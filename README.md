@@ -6,8 +6,8 @@ Download Meridian, buy a license and get support at **https://meridian.nejack.co
 
 ## What this repository holds
 
-- **Releases.** Engine releases (`vX.Y.Z-engine`) hold the engine that Meridian downloads and installs by itself. The v4.3.2-engine release also holds `meridian-engine-v4.3.2-engine-source.zip`, the source that engine was built from. From Meridian's first public release, app releases (`vX.Y.Z`) hold the Meridian download.
-- **The source that the open-source licenses require:** the scripts that build and package the engine, Meridian's patches to Wine and DXVK, its fork of DepotDownloader, and its stand-in for Wine's CoreMessaging DLL. The tag for each engine release (for example `v4.3.2-engine`) marks the files that engine was built from.
+- **Releases.** Engine releases (`vX.Y.Z-engine`) hold the engine that Meridian downloads and installs by itself, and `meridian-engine-vX.Y.Z-engine-source.zip`: the build scripts and patches at that tag, with the source of the engine's LGPL and GPL parts. App releases (`vX.Y.Z`) hold the Meridian download.
+- **The source that the open-source licenses require:** the scripts that build and package the engine, Meridian's patches to Wine, DXMT, MoltenVK, SPIRV-Cross and DXVK, its fork of DepotDownloader, and its stand-in for Wine's CoreMessaging DLL. The tag for each engine release (for example `v4.4.1-engine`) marks the files that engine was built from.
 - **The issue tracker** for bugs and game requests.
 
 The Meridian app's own source code is not in this repository, and this repository doesn't take pull requests. Bug reports and game requests are welcome as issues.
@@ -23,9 +23,9 @@ Questions about a purchase, a license, a refund or privacy go to support at http
 
 ## Building the engine
 
-The engine's Wine and the libraries it loads are x86_64 and run under Rosetta 2; its DepotDownloader is an arm64 program. It is built on an Apple silicon Mac from Wine 11.0 as CodeWeavers publishes it in the CrossOver 26.3.0 source, with Meridian's patches, plus DXVK's Direct3D 9, the Khronos Vulkan loader, Mesa's KosmicKrisp driver and the libraries Wine uses. DXMT and MoltenVK are their projects' own release builds, which the scripts download. The header of each script says what it builds and why.
+The engine's Wine and the libraries it loads are x86_64 and run under Rosetta 2; its DepotDownloader is an arm64 program. It is built on an Apple silicon Mac from Wine 11.0 as CodeWeavers publishes it in the CrossOver 26.3.0 source, with Meridian's patches, plus DXMT, MoltenVK, DXVK's Direct3D 9, the Khronos Vulkan loader, Mesa's KosmicKrisp driver and the libraries Wine uses. DXMT, MoltenVK and DXVK are built from their projects' source with the patches in `Scripts/engine/patches/`. The header of each script says what it builds and why.
 
-You need the Xcode command line tools and Homebrew, then:
+You need Xcode with its Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`; MoltenVK and DXMT build with it) and Homebrew, then:
 
 ```sh
 brew install meson ninja cmake bison flex autoconf automake libtool mingw-w64 coreutils gh pkgconf \
@@ -34,8 +34,9 @@ brew install meson ninja cmake bison flex autoconf automake libtool mingw-w64 co
 
 | Step | Script |
 |---|---|
-| x86_64 libraries: GnuTLS, nettle, GMP, FreeType, SDL2, MoltenVK, GLib, GStreamer | `Scripts/engine/build-deps.sh` |
+| x86_64 libraries: GnuTLS, nettle, GMP, FreeType, SDL2, MoltenVK (with the patches in `Scripts/engine/patches/moltenvk/` and `spirv-cross/`), GLib, GStreamer | `Scripts/engine/build-deps.sh` |
 | Wine, with the patches in `Scripts/engine/patches/wine/` | `Scripts/engine/build-wine.sh` |
+| DXMT, with the patches in `Scripts/engine/patches/dxmt/`, and the LLVM 15 it links | `Scripts/engine/build-dxmt.sh` |
 | DXVK's d3d9, the Vulkan loader and KosmicKrisp | `Scripts/engine/build-d3d9.sh` |
 | Assemble, relink, sign and pack the engine | `Scripts/engine/package-engine.sh` |
 | Headless smoke tests | `Scripts/engine/smoke/smoke-test.sh` |
@@ -50,6 +51,8 @@ brew install meson ninja cmake bison flex autoconf automake libtool mingw-w64 co
 |---|---|
 | `Scripts/engine/patches/wine/`, `Scripts/engine/patches/wine-unverified/` | LGPL-2.1-or-later, like Wine |
 | `Scripts/coremessaging/` | LGPL-2.1-or-later, like the Wine code it is based on |
+| `Scripts/engine/patches/dxmt/` | MIT, like DXMT |
+| `Scripts/engine/patches/moltenvk/`, `Scripts/engine/patches/spirv-cross/` | Apache-2.0, like MoltenVK and SPIRV-Cross |
 | `Scripts/engine/patches/dxvk/` | zlib, like DXVK |
 | `Scripts/depotdownloader/` | GPL-2.0, like DepotDownloader |
 | Everything else (the build scripts and smoke tests) | MIT, see [LICENSE](LICENSE) |
