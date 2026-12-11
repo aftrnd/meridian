@@ -8,13 +8,20 @@ Download Meridian, buy a license and get support at **https://meridian.nejack.co
 
 - **Releases.** Engine releases (`vX.Y.Z-engine`) hold the engine that Meridian downloads and installs by itself, and `meridian-engine-vX.Y.Z-engine-source.zip`: the build scripts and patches at that tag, with the source of the engine's LGPL and GPL parts. App releases (`vX.Y.Z`) hold the Meridian download.
 - **The source that the open-source licenses require:** the scripts that build and package the engine, Meridian's patches to Wine, DXMT, MoltenVK, SPIRV-Cross and DXVK, its fork of DepotDownloader, and its stand-in for Wine's CoreMessaging DLL. The tag for each engine release (for example `v4.4.1-engine`) marks the files that engine was built from.
-- **The issue tracker** for bugs and game requests.
+- **The issue tracker:** bug reports, and players' reports of how games run in Meridian, kept as one issue per game.
 
-The Meridian app's own source code is not in this repository, and this repository doesn't take pull requests. Bug reports and game requests are welcome as issues.
+The Meridian app's own source code is not in this repository, and this repository doesn't take pull requests. Bug reports and reports of how a game runs are welcome as issues.
 
-## Reporting a problem
+## Reporting how a game runs, or a problem
 
-Open a [new issue](https://github.com/aftrnd/meridian/issues/new/choose) and pick **Bug report** or **Game request**. Issues are public, so:
+Open a [new issue](https://github.com/aftrnd/meridian/issues/new/choose) and pick the form that fits:
+
+- **A game runs well**, **A game runs with issues** or **A game doesn't start**, for a game. Each asks for the game's Steam store link and your Meridian and Wine Engine versions.
+- **Bug report**, for a part of Meridian itself.
+
+Every game has one issue, named as Steam names the game. A script (`.github/scripts/compat-reports.mjs`) files each report there as a comment and closes the report, so the title you type doesn't matter and a game is never listed twice. A game's issue is open while there is something to fix. When a fix ships, the issue is closed with the version that has it; a problem reported from that version or a later one opens it again. The script also writes every game's counts to `community.json` on the `compat-data` branch.
+
+Issues are public, so:
 
 - **Never post a license key or an email address** in an issue or a comment, yours or anyone else's.
 - Don't attach the diagnostics zip. It can contain Steam names, so email it to support@nejack.com with the issue number.
@@ -55,6 +62,6 @@ brew install meson ninja cmake bison flex autoconf automake libtool mingw-w64 co
 | `Scripts/engine/patches/moltenvk/`, `Scripts/engine/patches/spirv-cross/` | Apache-2.0, like MoltenVK and SPIRV-Cross |
 | `Scripts/engine/patches/dxvk/` | zlib, like DXVK |
 | `Scripts/depotdownloader/` | GPL-2.0, like DepotDownloader |
-| Everything else (the build scripts and smoke tests) | MIT, see [LICENSE](LICENSE) |
+| Everything else (the build scripts, the smoke tests and the script that files game reports) | MIT, see [LICENSE](LICENSE) |
 
 Each of those directories has its own `LICENSE` file. The third-party components inside the engine, and their licenses, are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

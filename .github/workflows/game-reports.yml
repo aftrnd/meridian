@@ -1,0 +1,42 @@
+name: Game reports
+
+# Files each player's report under its game's one issue, and writes the list of games other tools read.
+# The work is in .github/scripts/compat-reports.mjs.
+on:
+  issues:
+    types: [opened, edited, closed, reopened, deleted]
+  issue_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      recount:
+        description: Read every game's reports again
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+# One run at a time. A run that waits can be replaced by a newer one, so every run handles all that is waiting.
+concurrency:
+  group: game-reports
+  cancel-in-progress: false
+
+jobs:
+  file:
+    # A comment on a pull request arrives as an issue comment too.
+    if: ${{ !github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - run: node --version && node .github/scripts/compat-reports.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RECOUNT: ${{ inputs.recount }}

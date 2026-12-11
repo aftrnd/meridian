@@ -1,0 +1,55 @@
+name: A game doesn't start
+description: A game won't start in Meridian, or closes before you can play.
+labels: ["report", "does not start"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. **Never post a license key or an email address** here, yours or anyone else's.
+        Every game has one issue, where all of its reports are kept. A script files yours there and closes this one.
+  - type: input
+    id: store
+    attributes:
+      label: Steam store link
+      description: The game's page on Steam. The number in it is how the reports for one game are kept together.
+      placeholder: https://store.steampowered.com/app/881100/
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What happens
+      description: What you see after you press Play. An error, a black window, nothing at all.
+    validations:
+      required: true
+  - type: input
+    id: meridian
+    attributes:
+      label: Meridian version
+      description: Meridian › Settings › Updates.
+      placeholder: 0.22.0
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: Wine Engine version
+      description: Meridian › Settings › Updates.
+      placeholder: 4.4.1
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS
+      description: Apple menu › About This Mac.
+      placeholder: MacBook Pro 14-inch (2023), M3 Pro, 18 GB, macOS 26.1
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you submit
+      options:
+        - label: This issue contains no license key and no email address.
+          required: true

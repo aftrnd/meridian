@@ -1,5 +1,5 @@
 name: Bug report
-description: A game or a part of Meridian doesn't work as it should.
+description: A part of Meridian itself doesn't work as it should. For a game, use one of the three forms above.
 labels: ["bug"]
 body:
   - type: markdown
