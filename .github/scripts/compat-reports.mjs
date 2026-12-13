@@ -328,7 +328,7 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     const missing = [];
     if (!appid) missing.push(`the game's Steam store link under "${STORE_HEADING}", for example \`${storeLink(881100)}\``);
     if (!app) missing.push('the version number under "Meridian version", for example `0.22.0`');
-    if (!engine) missing.push('the version number under "Wine Engine version", for example `4.4.1`');
+    if (!engine) missing.push('the version number under "Wine Engine version", for example `4.4.2`');
     if (missing.length) {
       return ask(issue, `This report can't be filed under its game yet. Edit it and add:\n\n${missing.map((m) => `- ${m}`).join('\n')}\n\nMeridian › Settings › Updates shows both version numbers. The report is filed as soon as it is edited.`);
     }
