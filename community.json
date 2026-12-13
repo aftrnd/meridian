@@ -1,5 +1,23 @@
 {
   "version": 1,
-  "updated": "2026-12-11T21:48:48.467Z",
-  "games": {}
+  "updated": "2026-12-13T23:29:20.762Z",
+  "games": {
+    "793370": {
+      "name": "KIDS",
+      "issue": 3,
+      "url": "https://github.com/aftrnd/meridian/issues/3",
+      "open": false,
+      "runsWell": 1,
+      "runsWithIssues": 0,
+      "doesNotStart": 0,
+      "fixed": null,
+      "regression": false,
+      "latest": {
+        "result": "runsWell",
+        "meridian": "0.26.0",
+        "engine": "4.4.2",
+        "at": "2026-12-13T23:29:09Z"
+      }
+    }
+  }
 }
