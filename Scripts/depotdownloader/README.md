@@ -35,6 +35,15 @@ GPL-2.0) modifies `Program.cs`, `Steam3Session.cs`, `ContentDownloader.cs`,
   logo, and the legacy `/steam/apps/{id}/logo.png` 404s for newer titles. The
   logo lives only in `common.library_assets_full.library_logo`. Meridian's
   library reads it for game artwork.
+- **`-licenses`** (Dec 12 2026) — sign in with `-username` and `-refreshtoken`
+  and print every license on the account as NDJSON, then exit:
+  `{"type":"license","package":N,"time":T,"flags":N,"licenseType":N,"paymentMethod":N,"apps":[…]}`.
+  `time` is when Steam granted the license (Unix seconds, `time_created`);
+  `apps` comes from PICS packageinfo, the list `AccountHasAccess` reads. Meridian's
+  library takes each game's Date Added from it (`SteamLicenses.swift`). No Web API
+  returns these dates. A fork without the mode stops at "Error: -app not
+  specified!" before connecting; this one, run with no credentials, says
+  "Error: -licenses requires -username and -refreshtoken".
 - **SIGTERM / SIGINT** → deterministic exit `130` (resume-safe; the partial
   download's `.DepotDownloader/depot.config` lets the next run resume).
 

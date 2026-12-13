@@ -2,7 +2,8 @@
 #
 # publish-engine.sh: build, smoke-test and publish a Meridian engine release.
 #
-# Usage: bash Scripts/engine/publish-engine.sh vX.Y.Z-engine [--no-upload]
+# Usage: bash Scripts/engine/publish-engine.sh vX.Y.Z-engine --notes <file>
+#        bash Scripts/engine/publish-engine.sh vX.Y.Z-engine --no-upload
 #
 # Builds the engine from the commit checked out, smoke-tests it, then
 # publishes the release that EngineDownloader installs from, in the public
@@ -10,17 +11,25 @@
 # leaves the tarball at $BUILD_ROOT/meridian-engine-arm64.tar.gz: the build
 # an upload of the same commit would publish, and reuses.
 #
+# --notes names a file, outside this repository (its tree must be clean),
+# that says what the engine changes for players: a summary line, then a line
+# per change. Meridian shows them with the engine's update the way it shows
+# an app release's notes, the lines above the release's first heading, so
+# they go out with the release and are never added to it later.
+#
 #   1. build-deps.sh      x86_64 libraries, and MoltenVK with Meridian's patches (Vulkan → Metal)
 #   2. build-wine.sh      Wine from its published LGPL source
 #   3. build-dxmt.sh      DXMT with Meridian's patches, and its LLVM (D3D10/11 → Metal)
-#   4. build-d3d9.sh      DXVK d3d9, Vulkan loader, KosmicKrisp (D3D9 → Metal)
+#   4. build-d3d9.sh      DXVK d3d9, Vulkan loader, KosmicKrisp (D3D9 → Metal), and the
+#                         loader as vulkan-1.dll (Vulkan layers, for every Vulkan game)
 #   5. package-engine.sh  stage, relink, sign, prefix template, tarball
 #   6. smoke/smoke-test.sh  DXMT, wined3d and DXVK (32/64-bit), Vulkan and HTTPS, headless
 #   7. public repo        PUBLIC_PATHS of this commit, committed and tagged vX.Y.Z-engine
 #   8. source archive     meridian-engine-vX.Y.Z-engine-source.zip: that tag, and the
 #                         upstream source of the LGPL and GPL components and of
 #                         what DepotDownloader bundles (make_source_zip)
-#   9. gh release create  from that tag, both files attached, not marked Latest
+#   9. gh release create  from that tag, both files attached, not marked Latest,
+#                         the notes for players over "What is in this engine"
 #
 # Steps 1 to 6 build a commit, never the working tree, which must be clean
 # (see Build). Uploading also needs a clone of $ENGINE_REPO at
@@ -35,9 +44,14 @@
 
 source "$(dirname "$0")/env.sh"
 
+USAGE="usage: publish-engine.sh vX.Y.Z-engine --notes <file> | --no-upload"
 TAG="${1:-}"
-[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-engine$ ]] || die "usage: publish-engine.sh vX.Y.Z-engine [--no-upload]"
-UPLOAD=1; [ "${2:-}" = "--no-upload" ] && UPLOAD=0
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-engine$ ]] || die "$USAGE"
+UPLOAD=1; NOTES=""
+case "${2:-}" in
+    --no-upload) UPLOAD=0 ;;
+    --notes)     NOTES="${3:-}" ;;
+esac
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ARCHIVE="$BUILD_ROOT/meridian-engine-arm64.tar.gz"
 SOURCE_ZIP="$BUILD_ROOT/$(source_zip_name "$TAG")"
@@ -62,6 +76,13 @@ esac
 
 # Everything that can refuse the upload is checked before hours of building.
 preflight() {
+    # Read now, published as read: the file may be gone hours later. The
+    # check is the app's own reading of a release's notes; it lives in the
+    # app's repository, where uploads run.
+    [ -n "$NOTES" ] && [ -f "$NOTES" ] || die "$USAGE (the notes for players: a summary line, then a line per change)"
+    bash "$HERE/../check-release-notes.sh" "$NOTES" || die "$NOTES doesn't fit the update card"
+    NOTES_TEXT="$(cat "$NOTES")"
+
     command -v gh >/dev/null || die "brew install gh && gh auth login"
     gh auth status >/dev/null 2>&1 || die "gh is not authenticated: gh auth login"
 
@@ -342,11 +363,16 @@ git -C "$PUBLIC_CHECKOUT" push -q origin main "refs/tags/$TAG"
 # engine the app downloads by itself.
 gh release create "$TAG" --repo "$ENGINE_REPO" --verify-tag --latest=false --title "Engine $TAG" \
     "$ARCHIVE" "$SOURCE_ZIP" --notes "$(cat <<EOF
+$NOTES_TEXT
+
+## What is in this engine
+
 Meridian engine, built from source by Scripts/engine/.
 
 - Wine $(cat "$SRC/wine/VERSION" | sed 's/Wine version //') from its published ${WINE_SOURCE_VERSION} source (LGPL-2.1) plus the Meridian patches
 - $(cat "$STAGE/wine/meridian-dxmt-version.txt") (D3D10/11 → Metal), selected per launch via WINEDLLPATH
 - DXVK d3d9, the Khronos Vulkan loader and Mesa KosmicKrisp (D3D9 → Metal on macOS 26, for games that opt in): $(cat "$STAGE/wine/meridian-d3d9-version.txt")
+- The Khronos Vulkan loader as vulkan-1.dll in place of Wine's own, so Vulkan layers load (Steam's overlay in Vulkan games)
 - MoltenVK 1.4.2 from source plus the Meridian patches (Vulkan → Metal), GnuTLS, GStreamer (VideoToolbox decode)
 - x86_64 under Rosetta 2, WoW64 for 32-bit games, 32-bit Wine modules built with SSE math
 

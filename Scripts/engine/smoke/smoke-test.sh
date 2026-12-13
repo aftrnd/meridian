@@ -18,6 +18,9 @@
 #   6. Vulkan through MoltenVK, headless: a 4x multisampled fragment shader in
 #      which one invocation of a subgroup writes for the others loses no write
 #      (Godot's Forward+ light clusters; patches/moltenvk)
+#   7. A Vulkan layer registered the way Steam registers its overlay is listed,
+#      loaded and in the device's chain (64- and 32-bit): vulkan-1.dll is the
+#      Khronos loader, where Wine's own loads no layers
 
 source "$(dirname "$0")/../env.sh"
 
@@ -48,6 +51,11 @@ for shader in vert:vert pick.frag:pick_frag all.frag:all_frag; do
     cat "$OUT/shader.h" >> "$OUT/vksubgroupprobe_spv.h"
 done
 x86_64-w64-mingw32-gcc -O2 -I"$DEPS/include" -I"$OUT" -o "$OUT/vksubgroupprobe64.exe" "$HERE/vksubgroupprobe.c"
+for bits in 64 32; do
+    cc=$([ "$bits" = 32 ] && echo i686-w64-mingw32-gcc || echo x86_64-w64-mingw32-gcc)
+    "$cc" -O2 -I"$DEPS/include" -o "$OUT/vklayerprobe$bits.exe" "$HERE/vklayerprobe.c" -lpsapi
+    "$cc" -O2 -I"$DEPS/include" -shared -static-libgcc -Wl,--kill-at -o "$OUT/vklayerprobe-layer$bits.dll" "$HERE/vklayerprobe-layer.c"
+done
 
 rm -rf "$P"; cp -R "$ENGINE/prefix-template" "$P"
 ln -sfn ../drive_c "$P/dosdevices/c:"
@@ -106,6 +114,40 @@ fi
 # One invocation of a subgroup writing for the others, under 4x multisampling:
 # stock MoltenVK 1.4.2 loses about a fifth of the writes in every run.
 run wined3d vksubgroupprobe64.exe '4 samples: [1-9][0-9]* marks, 0 lost' 'RESULT PASS'
+
+# A layer registered the way Steam registers its overlay (a manifest named
+# under ImplicitLayers, switched on by a variable): the loader lists it, loads
+# it, and makes the device through it. Wine's own vulkan-1.dll lists none, and
+# Steam's overlay never opened in a Vulkan game.
+vulkan_layer() {
+    local bits
+    mkdir -p "$P/drive_c/vklayer"
+    for bits in 64 32; do
+        cp "$OUT/vklayerprobe-layer$bits.dll" "$P/drive_c/vklayer/"
+        cat > "$P/drive_c/vklayer/vklayerprobe-layer$bits.json" <<JSON
+{
+    "file_format_version": "1.0.0",
+    "layer": {
+        "name": "VK_LAYER_MERIDIAN_smoke",
+        "type": "GLOBAL",
+        "library_path": ".\\\\vklayerprobe-layer$bits.dll",
+        "api_version": "1.1.0",
+        "implementation_version": "1",
+        "description": "Meridian smoke-test layer",
+        "disable_environment": { "DISABLE_VK_LAYER_MERIDIAN_smoke_1": "1" },
+        "enable_environment": { "ENABLE_VK_LAYER_MERIDIAN_smoke_1": "1" }
+    }
+}
+JSON
+        wine_output wined3d reg add 'HKLM\Software\Khronos\Vulkan\ImplicitLayers' \
+            /v "C:\\vklayer\\vklayerprobe-layer$bits.json" /t REG_DWORD /d 0 /f "/reg:$bits" >/dev/null
+        RUN_ENV=(ENABLE_VK_LAYER_MERIDIAN_smoke_1=1)
+        run wined3d "vklayerprobe$bits.exe" 'layer VK_LAYER_MERIDIAN_smoke' \
+            "modules after device:.* vklayerprobe-layer$bits\\.dll" 'RESULT PASS'
+        RUN_ENV=()
+    done
+}
+vulkan_layer
 
 # A game is a program in a Steam library that another Windows program starts,
 # as Steam does: the loader puts a copy of itself in the game bundle for it

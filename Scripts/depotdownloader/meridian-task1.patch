@@ -1,5 +1,5 @@
 diff --git a/DepotDownloader/ContentDownloader.cs b/DepotDownloader/ContentDownloader.cs
-index a59a69f..85fb130 100644
+index a59a69f..5f6aca4 100644
 --- a/DepotDownloader/ContentDownloader.cs
 +++ b/DepotDownloader/ContentDownloader.cs
 @@ -29,6 +29,17 @@ namespace DepotDownloader
@@ -20,7 +20,7 @@ index a59a69f..85fb130 100644
          private static Steam3Session steam3;
          private static CDNClientPool cdnPool;
  
-@@ -179,6 +190,108 @@ namespace DepotDownloader
+@@ -179,6 +190,134 @@ namespace DepotDownloader
              return section_kv;
          }
  
@@ -38,6 +38,32 @@ index a59a69f..85fb130 100644
 +        // where <hash> is the 40-hex content directory (the segment before the
 +        // filename, e.g. "4037b4ea.../logo.png" → "4037b4ea..."). Empty when the
 +        // app does not publish that asset.
++        /// Meridian: every license on the account, each with the apps its package
++        /// grants (PICS packageinfo `appids`, the list AccountHasAccess reads), as
++        /// `license` NDJSON lines. The list arrives right after logon
++        /// (LicenseListCallback); it's waited for up to 30 s.
++        public static async Task DumpLicensesAsync()
++        {
++            for (var waited = 0; steam3.Licenses == null && waited < 30_000; waited += 100)
++            {
++                await Task.Delay(100).ConfigureAwait(false);
++            }
++
++            var licenses = steam3.Licenses ?? throw new Exception("Steam sent no license list");
++            await steam3.RequestPackageInfo(licenses.Select(x => x.PackageID).Distinct()).ConfigureAwait(false);
++
++            foreach (var license in licenses)
++            {
++                steam3.PackageInfo.TryGetValue(license.PackageID, out var package);
++                var apps = package?.KeyValues["appids"].Children
++                    .Select(child => child.AsUnsignedInteger())
++                    .Where(app => app != 0)
++                    .ToArray() ?? [];
++                MeridianJson.License(license.PackageID, license.TimeCreated, (uint)license.LicenseFlags,
++                                     (uint)license.LicenseType, (uint)license.PaymentMethod, apps);
++            }
++        }
++
 +        public static async Task DumpAppInfoAsync(uint[] appIds)
 +        {
 +            // Extracts the leading content-hash directory from an appinfo asset
@@ -129,7 +155,7 @@ index a59a69f..85fb130 100644
          static uint GetSteam3AppBuildNumber(uint appId, string branch)
          {
              if (appId == INVALID_APP_ID)
-@@ -309,9 +422,13 @@ namespace DepotDownloader
+@@ -309,9 +448,13 @@ namespace DepotDownloader
  
          public static bool InitializeSteam3(string username, string password)
          {
@@ -145,7 +171,7 @@ index a59a69f..85fb130 100644
              {
                  _ = AccountSettingsStore.Instance.LoginTokens.TryGetValue(username, out loginToken);
              }
-@@ -590,7 +707,39 @@ namespace DepotDownloader
+@@ -590,7 +733,39 @@ namespace DepotDownloader
  
              try
              {
@@ -185,7 +211,7 @@ index a59a69f..85fb130 100644
              }
              catch (OperationCanceledException)
              {
-@@ -941,6 +1090,12 @@ namespace DepotDownloader
+@@ -941,6 +1116,12 @@ namespace DepotDownloader
                  }
              });
  
@@ -198,7 +224,7 @@ index a59a69f..85fb130 100644
              return new DepotFilesData
              {
                  depotDownloadInfo = depot,
-@@ -1369,6 +1524,15 @@ namespace DepotDownloader
+@@ -1369,6 +1550,15 @@ namespace DepotDownloader
                  downloadCounter.totalBytesUncompressed += chunk.UncompressedLength;
  
                  Ansi.Progress(downloadCounter.totalBytesUncompressed, downloadCounter.completeDownloadSize);
@@ -232,10 +258,10 @@ index 144853b..ee59d1f 100644
  }
 diff --git a/DepotDownloader/MeridianJson.cs b/DepotDownloader/MeridianJson.cs
 new file mode 100644
-index 0000000..60cec9d
+index 0000000..2e38f39
 --- /dev/null
 +++ b/DepotDownloader/MeridianJson.cs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,111 @@
 +// This file is subject to the terms and conditions defined
 +// in file 'LICENSE', which is part of this source code package.
 +
@@ -313,6 +339,20 @@ index 0000000..60cec9d
 +            Emit($"{{\"type\":\"error\",\"message\":\"{Escape(message)}\"}}");
 +        }
 +
++        /// {"type":"license","package":N,"time":T,"flags":N,"licenseType":N,"paymentMethod":N,"apps":[N,…]}
++        /// time: when Steam granted the license, Unix seconds (SteamKit's TimeCreated,
++        /// time_created on the wire). flags/licenseType/paymentMethod: Steam's
++        /// ELicenseFlags/ELicenseType/EPaymentMethod values. apps: the app ids the
++        /// package grants, empty when Steam sent no packageinfo for it.
++        public static void License(uint package, DateTime created, uint flags, uint licenseType,
++                                   uint paymentMethod, uint[] apps)
++        {
++            var time = new DateTimeOffset(DateTime.SpecifyKind(created, DateTimeKind.Utc)).ToUnixTimeSeconds();
++            Emit($"{{\"type\":\"license\",\"package\":{package},\"time\":{time},\"flags\":{flags}," +
++                 $"\"licenseType\":{licenseType},\"paymentMethod\":{paymentMethod}," +
++                 $"\"apps\":[{string.Join(",", apps)}]}}");
++        }
++
 +        /// {"type":"appinfo","appid":N,"logo":"<hash>","capsule":"<hash>","hero":"<hash>",
 +        ///  "logoPinned":"<BottomLeft|CenterCenter|…>","logoWidthPct":D,"logoHeightPct":D}
 +        /// Empty string / 0 for any asset or position field the app does not publish.
@@ -334,7 +374,7 @@ index 0000000..60cec9d
 +    }
 +}
 diff --git a/DepotDownloader/Program.cs b/DepotDownloader/Program.cs
-index 26b7f16..35db5de 100644
+index 26b7f16..2b7d72a 100644
 --- a/DepotDownloader/Program.cs
 +++ b/DepotDownloader/Program.cs
 @@ -19,6 +19,10 @@ namespace DepotDownloader
@@ -431,7 +471,7 @@ index 26b7f16..35db5de 100644
              }
  
              ContentDownloader.Config.DownloadManifestOnly = HasParameter(args, "-manifest-only");
-@@ -159,6 +203,51 @@ namespace DepotDownloader
+@@ -159,6 +203,88 @@ namespace DepotDownloader
  
              #endregion
  
@@ -480,10 +520,47 @@ index 26b7f16..35db5de 100644
 +                }
 +            }
 +
++            // Meridian: -licenses — every license on the account (its package, when
++            // Steam granted it, its flags, type and payment method, and the apps it
++            // grants from PICS packageinfo) as NDJSON, then exit. The app reads each
++            // game's Date Added from them. Needs -username and -refreshtoken.
++            if (HasParameter(args, "-licenses"))
++            {
++                PrintUnconsumedArgs(args);
++
++                if (username == null)
++                {
++                    Console.Error.WriteLine("Error: -licenses requires -username and -refreshtoken");
++                    return 1;
++                }
++
++                if (InitializeSteam(username))
++                {
++                    try
++                    {
++                        await ContentDownloader.DumpLicensesAsync().ConfigureAwait(false);
++                    }
++                    catch (Exception e)
++                    {
++                        Console.Error.WriteLine("licenses failed: {0}", e.Message);
++                        return 1;
++                    }
++                    finally
++                    {
++                        ContentDownloader.ShutdownSteam3();
++                    }
++                    return 0;
++                }
++                else
++                {
++                    return InitializeFailedExitCode();
++                }
++            }
++
              var appId = GetParameter(args, "-app", ContentDownloader.INVALID_APP_ID);
              if (appId == ContentDownloader.INVALID_APP_ID)
              {
-@@ -174,7 +263,7 @@ namespace DepotDownloader
+@@ -174,7 +300,7 @@ namespace DepotDownloader
  
                  PrintUnconsumedArgs(args);
  
@@ -492,7 +569,7 @@ index 26b7f16..35db5de 100644
                  {
                      try
                      {
-@@ -199,8 +288,7 @@ namespace DepotDownloader
+@@ -199,8 +325,7 @@ namespace DepotDownloader
                  }
                  else
                  {
@@ -502,7 +579,7 @@ index 26b7f16..35db5de 100644
                  }
  
                  #endregion
-@@ -211,7 +299,7 @@ namespace DepotDownloader
+@@ -211,7 +336,7 @@ namespace DepotDownloader
  
                  PrintUnconsumedArgs(args);
  
@@ -511,7 +588,7 @@ index 26b7f16..35db5de 100644
                  {
                      try
                      {
-@@ -236,8 +324,7 @@ namespace DepotDownloader
+@@ -236,8 +361,7 @@ namespace DepotDownloader
                  }
                  else
                  {
@@ -521,7 +598,7 @@ index 26b7f16..35db5de 100644
                  }
  
                  #endregion
-@@ -309,7 +396,7 @@ namespace DepotDownloader
+@@ -309,7 +433,7 @@ namespace DepotDownloader
  
                  PrintUnconsumedArgs(args);
  
@@ -530,7 +607,7 @@ index 26b7f16..35db5de 100644
                  {
                      try
                      {
-@@ -334,8 +421,7 @@ namespace DepotDownloader
+@@ -334,8 +458,7 @@ namespace DepotDownloader
                  }
                  else
                  {
@@ -540,7 +617,7 @@ index 26b7f16..35db5de 100644
                  }
  
                  #endregion
-@@ -344,55 +430,32 @@ namespace DepotDownloader
+@@ -344,55 +467,32 @@ namespace DepotDownloader
              return 0;
          }
  

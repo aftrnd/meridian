@@ -4,11 +4,22 @@
 #
 #   DXVK          d3d9.dll (32/64-bit PE), Direct3D 9 → Vulkan     zlib
 #   Vulkan-Loader libvulkan.1.dylib (x86_64), picks the driver      Apache-2.0
+#                 vulkan-1.dll (32/64-bit PE), loads Vulkan layers
 #   KosmicKrisp   libvulkan_kosmickrisp.dylib (x86_64), Vulkan →    MIT
 #                 Metal 4 (Mesa); needs macOS 26 at run time
 #
 # Usage: bash Scripts/engine/build-d3d9.sh
-#   Output: $WORK/d3d9-install/{dxvk/{x86_64,i386}-windows/d3d9.dll, lib64/*.dylib}
+#   Output: $WORK/d3d9-install/{dxvk/{x86_64,i386}-windows/d3d9.dll, lib64/*.dylib,
+#           vulkan-1/{x86_64,i386}-windows/vulkan-1.dll}
+#
+# vulkan-1.dll is for every Vulkan program, not only this path: Wine's own
+# vulkan-1.dll hands each call straight to winevulkan and loads no layers, so
+# a layer registered under HKLM\Software\Khronos\Vulkan\ImplicitLayers never
+# ran. Steam draws its overlay in a Vulkan game through such a layer, and its
+# overlay never opened in one (Dec 12 2026: Steam started it for no Vulkan
+# launch and for every Direct3D and OpenGL one). The Khronos loader reads
+# that key, and takes winevulkan as its driver from the Drivers key that
+# Wine's winevulkan registers.
 #
 # Why not MoltenVK: DXVK 3.x samples every D3D9 texture through one image that
 # is also used for depth compares; MoltenVK 1.4.2's SPIRV-Cross types it
@@ -80,6 +91,26 @@ build_loader() {
     ninja -C "$bdir" > "$WORK/vkloader-build.log" 2>&1 || die "Vulkan-Loader build failed (see $WORK/vkloader-build.log)"
     mkdir -p "$OUT/lib64"
     cp "$bdir/loader/libvulkan.1.dylib" "$OUT/lib64/"
+
+    # The same loader as Windows' vulkan-1.dll. USE_GAS: its MASM sources need
+    # an assembler MinGW doesn't have. Static: no libgcc DLL to ship beside it.
+    local bits triple arch
+    for bits in 32 64; do
+        triple=$([ "$bits" = 32 ] && echo i686-w64-mingw32 || echo x86_64-w64-mingw32)
+        arch=$([ "$bits" = 32 ] && echo i386-windows || echo x86_64-windows)
+        bdir="$WORK/build-vkloader-win$bits"
+        rm -rf "$bdir"
+        cmake -S "$src" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR="$([ "$bits" = 32 ] && echo x86 || echo x86_64)" \
+            -DCMAKE_C_COMPILER="$triple-gcc" -DCMAKE_CXX_COMPILER="$triple-g++" -DCMAKE_RC_COMPILER="$triple-windres" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libgcc -static" -DUSE_GAS=ON \
+            -DUPDATE_DEPS=ON -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF > "$WORK/vkloader-win$bits-setup.log" 2>&1 \
+            || { tail -20 "$WORK/vkloader-win$bits-setup.log"; die "Vulkan-Loader $bits-bit Windows configure failed"; }
+        ninja -C "$bdir" > "$WORK/vkloader-win$bits-build.log" 2>&1 \
+            || die "Vulkan-Loader $bits-bit Windows build failed (see $WORK/vkloader-win$bits-build.log)"
+        mkdir -p "$OUT/vulkan-1/$arch"
+        cp "$bdir/loader/vulkan-1.dll" "$OUT/vulkan-1/$arch/"
+    done
 }
 
 # MARK: - KosmicKrisp

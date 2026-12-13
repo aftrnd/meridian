@@ -35,6 +35,9 @@
 #   goes through lib64/libvulkan.1.dylib (WINE_VULKAN_LIBRARY, patch 0009),
 #   which loads KosmicKrisp from lib64/kosmickrisp_icd.json (VK_DRIVER_FILES).
 #
+# Vulkan layers: lib/wine's vulkan-1.dll is the Khronos loader (build-d3d9.sh)
+# in place of Wine's own, which loads no layers; winevulkan is its driver.
+#
 # Game Mode: lib/wine/x86_64-unix/Meridian Game.app is the bundle games run
 # from (stage_game_bundle; Wine patch 0013).
 #
@@ -110,18 +113,20 @@ stage_dxmt() {
 # MARK: - D3D9
 
 # DXVK's d3d9 in lib/dxvk; the Vulkan loader, KosmicKrisp and its manifest in
-# lib64 (build-d3d9.sh). Before stage_libraries, which relinks and rpaths
-# every dylib in the tree.
+# lib64; the loader's vulkan-1.dll over Wine's own in lib/wine (build-d3d9.sh).
+# Before stage_libraries, which relinks and rpaths every dylib in the tree.
 stage_d3d9() {
     say "Staging the D3D9 path ($(cat "$D3D9_INSTALL/versions.txt"))"
     local arch dll strip
     for arch in x86_64-windows i386-windows; do
-        mkdir -p "$W/lib/dxvk/$arch"
-        dll="$W/lib/dxvk/$arch/d3d9.dll"
-        cp "$D3D9_INSTALL/dxvk/$arch/d3d9.dll" "$dll"
         strip=$([ "$arch" = i386-windows ] && echo i686-w64-mingw32-strip || echo x86_64-w64-mingw32-strip)
-        "$strip" -s "$dll"
-        mark_builtin "$dll"
+        mkdir -p "$W/lib/dxvk/$arch"
+        cp "$D3D9_INSTALL/dxvk/$arch/d3d9.dll" "$W/lib/dxvk/$arch/d3d9.dll"
+        cp "$D3D9_INSTALL/vulkan-1/$arch/vulkan-1.dll" "$W/lib/wine/$arch/vulkan-1.dll"
+        for dll in "$W/lib/dxvk/$arch/d3d9.dll" "$W/lib/wine/$arch/vulkan-1.dll"; do
+            "$strip" -s "$dll"
+            mark_builtin "$dll"
+        done
     done
     mkdir -p "$W/lib64"
     cp "$D3D9_INSTALL"/lib64/* "$W/lib64/"
@@ -129,8 +134,8 @@ stage_d3d9() {
 }
 
 # Wine loads a DLL from its own directories only when the DOS stub says
-# "Wine builtin DLL" at 0x40 (what winebuild --builtin writes); DXVK's
-# MinGW build doesn't, and Wine would skip it without a word.
+# "Wine builtin DLL" at 0x40 (what winebuild --builtin writes); a MinGW
+# build doesn't, and Wine would skip it without a word.
 mark_builtin() {
     python3 -I - "$1" <<'PY'
 import struct, sys
@@ -436,7 +441,7 @@ LLVM (built into DXMT's winemetal.so)              Apache-2.0 with LLVM exceptio
 MoltenVK 1.4.2 (Meridian's patches/moltenvk applied)  Apache-2.0 https://github.com/KhronosGroup/MoltenVK
 SPIRV-Cross (built into MoltenVK; Meridian's patches/spirv-cross applied)  Apache-2.0 https://github.com/KhronosGroup/SPIRV-Cross
 DXVK (d3d9; Meridian's patches/dxvk applied)       zlib       https://github.com/doitsujin/dxvk
-Vulkan-Loader                                      Apache-2.0 https://github.com/KhronosGroup/Vulkan-Loader
+Vulkan-Loader (also vulkan-1.dll, in place of Wine's)  Apache-2.0 https://github.com/KhronosGroup/Vulkan-Loader
 Mesa KosmicKrisp                                   MIT        https://gitlab.freedesktop.org/mesa/mesa
   Revisions: $(cat "$D3D9_INSTALL/versions.txt")
 GnuTLS                                             LGPL-2.1+  https://gnutls.org
@@ -495,6 +500,12 @@ validate() {
     [ "$game/MacOS/ntdll.so" -ef "$W/lib/wine/x86_64-unix/ntdll.so" ] || die "the game bundle's ntdll.so link is broken"
     for f in "${SWITCHED_DLLS[@]}"; do
         [ ! -e "$W/lib/wine/x86_64-windows/$f.dll" ] || die "$f.dll still in lib/wine (would shadow WINEDLLPATH)"
+    done
+    # vulkan-1.dll is the Khronos loader: Wine's own loads no Vulkan layers,
+    # and Steam's overlay would stay out of every Vulkan game again.
+    for f in x86_64-windows i386-windows; do
+        LC_ALL=C grep -q -a -F 'Khronos\Vulkan\ImplicitLayers' "$W/lib/wine/$f/vulkan-1.dll" \
+            || die "lib/wine/$f/vulkan-1.dll is not the Khronos loader"
     done
     # MoltenVK is the patched build: an unpatched SPIRV-Cross still carries
     # the refusal that patches/spirv-cross removes, and Godot's Forward+

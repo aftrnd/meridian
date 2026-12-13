@@ -7,6 +7,7 @@
 #   • -refreshtoken <jwt>  → token-only logon (consumes Meridian's OAuth token;
 #                            interactive credential/QR/Steam-Guard auth removed)
 #   • -json                → newline-delimited JSON progress on stdout
+#   • -licenses            → the account's licenses as NDJSON (Date Added)
 #   • SIGTERM/SIGINT        → deterministic exit 130 (resume-safe via
 #                            .DepotDownloader/depot.config)
 #
