@@ -6,6 +6,10 @@
 // counts the game's reports and writes the list of every game to community.json on the
 // compat-data branch.
 //
+// A report filed by the account this repository belongs to is Meridian's developer's own test of
+// the game. It counts as any player's does, and the list also carries it by itself ("tested"),
+// so a game that test says runs well can be shown as Meridian Verified without a hand in it.
+//
 // What a person does by hand:
 //   - Close a game's issue when there is nothing left to fix. A later report of a problem opens
 //     it again. Rename it when Steam's name for the game is wrong.
@@ -174,19 +178,20 @@ function counts(report, fixed) {
   return version != null && compareVersions(version, fixed.version) >= 0;
 }
 
-/** Each player's latest report, the ones that still count, and their totals. */
-export function summarize(reports, fixed) {
+/**
+ * Each player's latest report, the ones that still count, and their totals. `tested` is the one
+ * among them filed by `owner`, the account the repository belongs to: the developer's own test.
+ */
+export function summarize(reports, fixed, owner = null) {
   const latest = new Map();
   for (const r of [...reports].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) latest.set(r.reporter, r);
   const current = [...latest.values()].filter((r) => counts(r, fixed));
   const totals = { well: 0, issues: 0, nostart: 0 };
   for (const r of current) totals[r.result] += 1;
-  const newest = current.at(-1) ?? null;
-  return {
-    current,
-    totals,
-    latest: newest && { result: newest.result, app: newest.app ?? null, engine: newest.engine ?? null, at: newest.at },
-  };
+  const brief = (r) => (r ? { result: r.result, app: r.app ?? null, engine: r.engine ?? null, at: r.at } : null);
+  // GitHub's names differ in capitals only for show.
+  const own = owner ? current.find((r) => String(r.reporter).toLowerCase() === owner.toLowerCase()) : null;
+  return { current, totals, latest: brief(current.at(-1)), tested: brief(own) };
 }
 
 /** The label a game wears: what most players report. Problems win a tie, and so does the worse one. */
@@ -210,6 +215,11 @@ export function gameBody(repo, game) {
   ];
   if (game.fixed) {
     lines.push(`**Fixed in ${fixedWords(game.fixed)}.** Only reports from that version or a later one are counted.`, '');
+  }
+  if (game.tested) {
+    const from = game.tested.app ? `, Meridian ${game.tested.app}` : '';
+    const verified = game.tested.result === 'well' ? '**Meridian Verified.** ' : '';
+    lines.push(`${verified}Tested by Meridian's developer: ${RESULTS[game.tested.result].words.toLowerCase()}${from}, ${longDate(game.tested.at)}.`, '');
   }
   if (game.latest) {
     const from = game.latest.app ? `, Meridian ${game.latest.app}` : '';
@@ -235,6 +245,7 @@ function reportComment(report, issue, details, setup) {
 
 /** community.json: what the app and the site read. */
 export function buildData(repo, games, now) {
+  const brief = (r) => (r ? { result: RESULTS[r.result].key, meridian: r.app, engine: r.engine, at: r.at } : null);
   const out = {};
   for (const { number, game } of [...games].sort((a, b) => a.game.appid - b.game.appid)) {
     const t = game.totals ?? { well: 0, issues: 0, nostart: 0 };
@@ -248,9 +259,9 @@ export function buildData(repo, games, now) {
       doesNotStart: t.nostart,
       fixed: game.fixed ? { in: game.fixed.in, version: game.fixed.version } : null,
       regression: game.regression === true,
-      latest: game.latest
-        ? { result: RESULTS[game.latest.result].key, meridian: game.latest.app, engine: game.latest.engine, at: game.latest.at }
-        : null,
+      latest: brief(game.latest),
+      // The developer's own latest report that still counts, or null: a game it says runs well is Meridian Verified.
+      tested: brief(game.tested),
     };
   }
   return { version: 1, updated: now.toISOString(), games: out };
@@ -268,6 +279,8 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
   for (const label of LABELS) if (!have.has(label.name)) await gh.createLabel(label);
 
   const isScript = (user) => user?.login === gh.login;
+  // The account the repository belongs to: its reports are the developer's own tests.
+  const owner = String(repo).split('/')[0];
   const games = new Map(); // appid -> { number, game }
   const byNumber = new Map();
   for (const issue of await gh.listIssues({ labels: LABEL.game, state: 'all' })) {
@@ -409,9 +422,10 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     const before = entry.game.fixed ?? null;
     const game = { appid: entry.game.appid, name: oneLine(issue.title, 120) || entry.game.name, fixed: command };
     const announce = Boolean(command) && !(before && before.comment === command.comment && before.in === command.in && before.version === command.version);
-    const { current, totals, latest } = summarize(reports, game.fixed);
+    const { current, totals, latest, tested } = summarize(reports, game.fixed, owner);
     game.totals = totals;
     game.latest = latest;
+    game.tested = tested;
 
     let state = issue.state;
     let regression = issue.labels.some((l) => l.name === LABEL.regression);

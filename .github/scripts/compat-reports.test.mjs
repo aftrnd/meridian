@@ -163,6 +163,7 @@ test('the first report of a problem opens the game one issue, named as Steam nam
     name: 'PEAK', issue: 2, url: 'https://github.com/someone/games/issues/2', open: true,
     runsWell: 0, runsWithIssues: 1, doesNotStart: 0, fixed: null, regression: false,
     latest: { result: 'runsWithIssues', meridian: '0.22.0', engine: '4.4.1', at: r.issue(report).created_at },
+    tested: null,
   });
 });
 
@@ -403,4 +404,51 @@ test('a renamed game issue keeps its new name', async () => {
   await r.go({ name: 'issues', action: 'edited', issue: game });
   assert.equal(r.data().games[12345].name, 'An Old Game');
   assert.match(r.issue(game).body, /How \*\*An Old Game\*\*/);
+});
+
+test("the owner's own report is the game's test, and only the owner's", async () => {
+  const r = repository();
+  // The repository is someone/games, so "someone" is its owner, however the name is capitalised.
+  const own = r.report('well', 'Someone', { meridian: '0.26.0', engine: '4.4.2', heading: 'Anything worth knowing' });
+  await r.go();
+  const game = r.games()[0].number;
+  assert.deepEqual(r.data().games[3527290].tested, { result: 'runsWell', meridian: '0.26.0', engine: '4.4.2', at: r.issue(own).created_at });
+  assert.match(r.issue(game).body, /\*\*Meridian Verified\.\*\* Tested by Meridian's developer: runs well, Meridian 0\.26\.0, 11 December 2026\./);
+  assert.equal(r.data().games[3527290].runsWell, 1, 'it counts as any report does');
+
+  // What players report changes the counts and never the test.
+  r.report('issues', 'ada', { details: 'Sound crackles.', meridian: '0.26.0' });
+  await r.go();
+  const after = r.data().games[3527290];
+  assert.deepEqual([after.runsWell, after.runsWithIssues], [1, 1]);
+  assert.equal(after.tested.result, 'runsWell');
+  assert.equal(after.latest.result, 'runsWithIssues');
+
+  // A game the owner never reported has no test.
+  r.report('well', 'ada', { store: 'https://store.steampowered.com/app/881100/', heading: 'Anything worth knowing' });
+  await r.go();
+  assert.equal(r.data().games[881100].tested, null);
+  assert.doesNotMatch(r.games().find((g) => g.title === 'Noita').body, /Meridian Verified|Tested by/);
+});
+
+test("the owner's latest report is the test, and a fix drops one from before it", async () => {
+  const r = repository();
+  r.report('well', 'someone', { meridian: '0.26.0', heading: 'Anything worth knowing' });
+  await r.go();
+  const game = r.games()[0].number;
+
+  r.report('issues', 'someone', { details: 'The music stops.', meridian: '0.26.1' });
+  await r.go();
+  assert.equal(r.data().games[3527290].tested.result, 'runsWithIssues');
+  assert.match(r.issue(game).body, /Tested by Meridian's developer: runs with issues, Meridian 0\.26\.1/);
+  assert.doesNotMatch(r.issue(game).body, /Meridian Verified/);
+
+  r.say(game, '/fixed 0.27.0', 'someone', 'OWNER');
+  await r.go({ name: 'issue_comment', action: 'created', issue: game });
+  assert.equal(r.data().games[3527290].tested, null, 'a test from before the fix no longer stands');
+
+  r.report('well', 'someone', { meridian: '0.27.0', heading: 'Anything worth knowing' });
+  await r.go();
+  assert.equal(r.data().games[3527290].tested.result, 'runsWell');
+  assert.match(r.issue(game).body, /\*\*Meridian Verified\.\*\*/);
 });
