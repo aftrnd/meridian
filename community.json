@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-14T00:38:16.152Z",
+  "updated": "2026-12-14T01:08:27.599Z",
   "games": {
     "70": {
       "name": "Half-Life",
@@ -23,6 +23,29 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-13T23:44:10Z"
+      }
+    },
+    "362890": {
+      "name": "Black Mesa",
+      "issue": 9,
+      "url": "https://github.com/aftrnd/meridian/issues/9",
+      "open": false,
+      "runsWell": 1,
+      "runsWithIssues": 0,
+      "doesNotStart": 0,
+      "fixed": null,
+      "regression": false,
+      "latest": {
+        "result": "runsWell",
+        "meridian": "0.26.0",
+        "engine": "4.4.2",
+        "at": "2026-12-14T01:08:17Z"
+      },
+      "tested": {
+        "result": "runsWell",
+        "meridian": "0.26.0",
+        "engine": "4.4.2",
+        "at": "2026-12-14T01:08:17Z"
       }
     },
     "793370": {
