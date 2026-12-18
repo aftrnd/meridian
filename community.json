@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-14T02:40:41.292Z",
+  "updated": "2026-12-18T18:17:37.130Z",
   "games": {
     "70": {
       "name": "Half-Life",
@@ -138,6 +138,29 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-13T23:29:09Z"
+      }
+    },
+    "1473350": {
+      "name": "(the) Gnorp Apologue",
+      "issue": 27,
+      "url": "https://github.com/aftrnd/meridian/issues/27",
+      "open": true,
+      "runsWell": 0,
+      "runsWithIssues": 0,
+      "doesNotStart": 1,
+      "fixed": null,
+      "regression": false,
+      "latest": {
+        "result": "doesNotStart",
+        "meridian": "0.26.1",
+        "engine": "4.4.2",
+        "at": "2026-12-18T18:17:15Z"
+      },
+      "tested": {
+        "result": "doesNotStart",
+        "meridian": "0.26.1",
+        "engine": "4.4.2",
+        "at": "2026-12-18T18:17:15Z"
       }
     },
     "1846170": {
