@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-18T18:28:56.613Z",
+  "updated": "2026-12-18T18:35:46.967Z",
   "games": {
     "70": {
       "name": "Half-Life",
@@ -299,6 +299,29 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-18T18:28:40Z"
+      }
+    },
+    "3618030": {
+      "name": "Flock Around",
+      "issue": 33,
+      "url": "https://github.com/aftrnd/meridian/issues/33",
+      "open": false,
+      "runsWell": 1,
+      "runsWithIssues": 0,
+      "doesNotStart": 0,
+      "fixed": null,
+      "regression": false,
+      "latest": {
+        "result": "runsWell",
+        "meridian": "0.26.1",
+        "engine": "4.4.2",
+        "at": "2026-12-18T18:35:36Z"
+      },
+      "tested": {
+        "result": "runsWell",
+        "meridian": "0.26.1",
+        "engine": "4.4.2",
+        "at": "2026-12-18T18:35:36Z"
       }
     },
     "4197610": {
