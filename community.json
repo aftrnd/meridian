@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-18T18:36:53.626Z",
+  "updated": "2026-12-21T20:13:00.392Z",
   "games": {
     "70": {
       "name": "Half-Life",
@@ -276,6 +276,29 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-14T01:37:38Z"
+      }
+    },
+    "3339880": {
+      "name": "OFF",
+      "issue": 37,
+      "url": "https://github.com/aftrnd/meridian/issues/37",
+      "open": true,
+      "runsWell": 0,
+      "runsWithIssues": 1,
+      "doesNotStart": 0,
+      "fixed": null,
+      "regression": false,
+      "latest": {
+        "result": "runsWithIssues",
+        "meridian": "0.26.1",
+        "engine": "4.4.2",
+        "at": "2026-12-21T20:12:47Z"
+      },
+      "tested": {
+        "result": "runsWithIssues",
+        "meridian": "0.26.1",
+        "engine": "4.4.2",
+        "at": "2026-12-21T20:12:47Z"
       }
     },
     "3588490": {
