@@ -1,0 +1,121 @@
+From 313b6dfc2bab63348d452f99e0133a82e18e5c63 Mon Sep 17 00:00:00 2001
+From: Feifan He <feifan@codeweavers.com>
+Date: Mon, 5 Oct 2026 18:56:35 +0800
+Subject: [PATCH] feat(d3d11): implement `SwapDeviceContextState()`
+
+Signed-off-by: Feifan He <feifan@codeweavers.com>
+
+Backported to v0.80 for Meridian from upstream e186434 (in v0.81). In
+v0.80 the call was a stub that logged "SwapDeviceContextState" and called
+abort(), so a program that swaps context states ended at its first swap.
+Wine's own Direct2D swaps around every draw. Meltdown Crew (Unreal 5)
+ended right after its first swap while loading (Dec 18 2026). Only the
+lines around the change differ from upstream.
+---
+ src/d3d11/d3d11_context_def.cpp   |  5 +++++
+ src/d3d11/d3d11_context_imm.cpp   | 28 ++++++++++++++++++++++++++++
+ src/d3d11/d3d11_context_impl.cpp  |  6 ------
+ src/d3d11/d3d11_context_state.hpp |  2 ++
+ 4 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 821a842..4f93a6d 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -456,6 +456,11 @@ public:
+     return context_flag;
+   }
+ 
++  void STDMETHODCALLTYPE
++  SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
++    // MSDN: SwapDeviceContextState is not supported on a deferred context.
++  }
++
+ private:
+   DeferredContextInternalState ctx_state;
+   null_mutex mutex;
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index b361f17..d387458 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1,4 +1,5 @@
+ #include "config/config.hpp"
++#include "d3d11_context_state.hpp"
+ #include "d3d11_fence.hpp"
+ #include "d3d11_private.h"
+ #include "d3d11_query.hpp"
+@@ -621,6 +622,32 @@ public:
+     return 0;
+   }
+ 
++  void
++  STDMETHODCALLTYPE
++  SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
++    InitReturnPtr(ppPreviousState);
++
++    if (!pState)
++      return;
++
++    std::lock_guard<d3d11_device_mutex> lock(mutex);
++
++    ResetEncodingContextState();
++
++    if (!state_object_)
++      state_object_ = new MTLD3D11DeviceContextState(device);
++    
++    state_object_->state = std::move(state_);
++
++    if (ppPreviousState)
++      *ppPreviousState = state_object_.ref();
++
++    state_object_ = static_cast<MTLD3D11DeviceContextState *>(pState);
++    state_ = std::move(state_object_->state);
++    
++    RestoreEncodingContextState();
++  }
++
+ private:
+   std::vector<Com<MTLD3D11OcclusionQuery>> pending_occlusion_queries;
+   CommandQueue &cmd_queue;
+@@ -628,6 +655,7 @@ private:
+   std::atomic<uint32_t> refcount = 0;
+   D3D11Multithread d3dmt_;
+   bool ignore_map_flag_no_wait_;
++  Com<MTLD3D11DeviceContextState, false> state_object_;
+ };
+ 
+ std::unique_ptr<MTLD3D11DeviceContextBase>
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d53be63..bc55bf3 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1845,12 +1845,6 @@ public:
+   // State Machine
+   //-----------------------------------------------------------------------------
+ 
+-  void
+-  STDMETHODCALLTYPE
+-  SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
+-    UNIMPLEMENTED("SwapDeviceContextState");
+-  }
+-
+   void
+   STDMETHODCALLTYPE
+   ClearState() override {
+diff --git a/src/d3d11/d3d11_context_state.hpp b/src/d3d11/d3d11_context_state.hpp
+index 3484bda..51c44db 100644
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -211,6 +211,8 @@ public:
+ 
+     return E_NOINTERFACE;
+   }
++
++  D3D11ContextState state = {};
+ };
+ 
+ } // namespace dxmt
+\ No newline at end of file
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,34 @@
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -2152,6 +2152,14 @@
+                 profile = value;
+                 break;
+ 
++            /* Meridian: win32u offers WGL_ARB_create_context_no_error for every
++             * driver, and SDL 2.0.6 to 2.26 passes its attribute, usually as 0,
++             * wherever it is offered. Refusing it failed the whole context.
++             * macOS has no contexts without error checking, and one that checks
++             * is always allowed in their place. */
++            case WGL_CONTEXT_OPENGL_NO_ERROR_ARB:
++                break;
++
+             default:
+                 WARN("Unknown attribute %s.\n", debugstr_attrib(attr, value));
+                 RtlSetLastWin32Error(ERROR_INVALID_PARAMETER);
+@@ -2171,12 +2179,12 @@
+                 flags |= WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB;
+         }
+ 
++        /* Meridian: a core context without the forward-compatible bit is what
++         * most games ask for, and a Windows driver gives it. macOS's is always
++         * forward-compatible, which takes away only what is deprecated, so the
++         * game gets that one. Wine 12 does the same. */
+         if (!(flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB))
+-        {
+             WARN("OS X only supports forward-compatible 3.2+ contexts\n");
+-            RtlSetLastWin32Error(ERROR_INVALID_VERSION_ARB);
+-            return FALSE;
+-        }
+         if (profile != WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
+         {
+             WARN("Compatibility profiles for GL version >= 3.2 not supported\n");

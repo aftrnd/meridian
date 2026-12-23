@@ -7,7 +7,8 @@
 #
 # Runs in a throwaway copy of the engine's prefix template, never the user's
 # Meridian bottle.
-#   1. D3D11 device through DXMT and wined3d (64- and 32-bit), headless
+#   1. D3D11 device through DXMT and wined3d (64- and 32-bit), headless, with
+#      its context state swapped for a new one and back (patches/dxmt 0005)
 #   2. D3D11 swap chain presenting 60 frames in a small window through the Mac
 #      driver (DXMT's winemetal → winemac), with a pixel read-back
 #   3. HTTPS through WinHTTP  (GnuTLS chain Steam networking depends on)
@@ -21,6 +22,8 @@
 #   7. A Vulkan layer registered the way Steam registers its overlay is listed,
 #      loaded and in the device's chain (64- and 32-bit): vulkan-1.dll is the
 #      Khronos loader, where Wine's own loads no layers
+#   8. An OpenGL 3.2 core context asked for the way SDL2 asks (64- and 32-bit;
+#      patch 0014)
 
 source "$(dirname "$0")/../env.sh"
 
@@ -42,6 +45,8 @@ i686-w64-mingw32-gcc   -O2 -o "$OUT/presentprobe32.exe" "$HERE/presentprobe.c" -
 x86_64-w64-mingw32-gcc -O2 -municode -o "$OUT/tlsprobe64.exe" "$HERE/tlsprobe.c" -lwinhttp
 x86_64-w64-mingw32-gcc -O2 -o "$OUT/d3d9probe64.exe" "$HERE/d3d9probe.c" -ld3d9 -lgdi32 -luser32
 i686-w64-mingw32-gcc   -O2 -o "$OUT/d3d9probe32.exe" "$HERE/d3d9probe.c" -ld3d9 -lgdi32 -luser32
+x86_64-w64-mingw32-gcc -O2 -o "$OUT/glprobe64.exe" "$HERE/glprobe.c" -lopengl32 -lgdi32
+i686-w64-mingw32-gcc   -O2 -o "$OUT/glprobe32.exe" "$HERE/glprobe.c" -lopengl32 -lgdi32
 # The Vulkan probe's shaders, as SPIR-V in one header; Vulkan's headers are
 # the ones MoltenVK was built with.
 : > "$OUT/vksubgroupprobe_spv.h"
@@ -92,10 +97,12 @@ run() {
 
 say "Smoke-testing $(cat "$W/meridian-engine-version.txt" 2>/dev/null || echo engine) at $ENGINE"
 # DXMT announces itself and offers feature level 11_x; wined3d tops out lower.
-run dxmt    d3d11probe64.exe 'feature level: 0xb'
-run dxmt    d3d11probe32.exe 'feature level: 0xb'
-run wined3d d3d11probe64.exe 'adapter: '
-run wined3d d3d11probe32.exe 'adapter: '
+# A new context state starts empty and the old one comes back as set (DXMT
+# 0.80 ended the program at the swap, as it ended Meltdown Crew).
+run dxmt    d3d11probe64.exe 'feature level: 0xb' 'context state: new 0x0, restored 0x5'
+run dxmt    d3d11probe32.exe 'feature level: 0xb' 'context state: new 0x0, restored 0x5'
+run wined3d d3d11probe64.exe 'adapter: ' 'context state: new 0x0, restored 0x5'
+run wined3d d3d11probe32.exe 'adapter: ' 'context state: new 0x0, restored 0x5'
 run dxmt    presentprobe64.exe 'presented 60/60 frames, pixel=0xffff..00'
 run dxmt    presentprobe32.exe 'presented 60/60 frames, pixel=0xffff..00'
 run wined3d presentprobe64.exe 'presented 60/60 frames, pixel=0xffff..00'
@@ -110,6 +117,11 @@ if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]; then
     run dxvk d3d9probe32.exe 'Radeon' 'RESULT PASS'
     RUN_ENV=()
 fi
+
+# SDL2's way to ask for OpenGL. Refused, a game that wants a 3.2 core context
+# ends at its start.
+run wined3d glprobe64.exe 'core: .*no_error offered' 'RESULT PASS'
+run wined3d glprobe32.exe 'core: .*no_error offered' 'RESULT PASS'
 
 # One invocation of a subgroup writing for the others, under 4x multisampling:
 # stock MoltenVK 1.4.2 loses about a fifth of the writes in every run.
