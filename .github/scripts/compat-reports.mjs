@@ -45,7 +45,8 @@ export const LABELS = [
 export const DATA_BRANCH = 'compat-data';
 export const DATA_PATH = 'community.json';
 const STORE_HEADING = 'Steam store link';
-const ANSWERS = { 'Steam store link': 'store', 'Meridian version': 'meridian', 'Wine Engine version': 'engine', 'Mac and macOS': 'mac' };
+// The engine was called Wine Engine before Meridian 0.27, and reports filed then keep that heading.
+const ANSWERS = { 'Steam store link': 'store', 'Meridian version': 'meridian', 'Meridian Engine version': 'engine', 'Wine Engine version': 'engine', 'Mac and macOS': 'mac' };
 const DETAILS_HEADINGS = new Set(['Anything worth knowing', 'What goes wrong', 'What happens']);
 const OWNERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -157,7 +158,7 @@ export function readFixed(body) {
   return m ? { in: m[1] ? 'engine' : 'app', version: m[2] } : null;
 }
 
-const fixedWords = (fixed) => `${fixed.in === 'engine' ? 'Wine Engine' : 'Meridian'} ${fixed.version}`;
+const fixedWords = (fixed) => `${fixed.in === 'engine' ? 'Meridian Engine' : 'Meridian'} ${fixed.version}`;
 
 const longDate = (iso) => {
   const d = new Date(iso);
@@ -341,7 +342,7 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     const missing = [];
     if (!appid) missing.push(`the game's Steam store link under "${STORE_HEADING}", for example \`${storeLink(881100)}\``);
     if (!app) missing.push('the version number under "Meridian version", for example `0.22.0`');
-    if (!engine) missing.push('the version number under "Wine Engine version", for example `4.4.2`');
+    if (!engine) missing.push("the engine's version number, for example `4.4.2`");
     if (missing.length) {
       return ask(issue, `This report can't be filed under its game yet. Edit it and add:\n\n${missing.map((m) => `- ${m}`).join('\n')}\n\nMeridian › Settings › Updates shows both version numbers. The report is filed as soon as it is edited.`);
     }
@@ -365,7 +366,7 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     }
 
     const { game, number } = entry;
-    const setup = [`Meridian ${app}`, `Wine Engine ${engine}`, oneLine(answers.mac, 200)].filter(Boolean).join(' · ');
+    const setup = [`Meridian ${app}`, `Meridian Engine ${engine}`, oneLine(answers.mac, 200)].filter(Boolean).join(' · ');
     const report = { result, reporter: issue.user.login, from: issue.number, at: issue.created_at, app, engine };
     // A run stopped after the comment and before the close must not file the report twice.
     const filed = (await gh.listComments(number)).some((c) => isScript(c.user) && readReport(c.body)?.from === issue.number);

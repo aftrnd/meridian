@@ -10,8 +10,8 @@ const BOT = { login: 'github-actions[bot]' };
 const PEAK = 'https://store.steampowered.com/app/3527290/';
 
 /** A report's text as GitHub writes a submitted form. */
-const form = ({ store = PEAK, details = '', meridian = '0.22.0', engine = '4.4.1', mac = 'Mac Studio, macOS 27.2.1', heading = 'What goes wrong' } = {}) =>
-  `### Steam store link\n\n${store}\n\n### ${heading}\n\n${details || '_No response_'}\n\n### Meridian version\n\n${meridian}\n\n### Wine Engine version\n\n${engine}\n\n### Mac and macOS\n\n${mac}\n\n### Before you submit\n\n- [x] This issue contains no license key and no email address.\n`;
+const form = ({ store = PEAK, details = '', meridian = '0.22.0', engine = '4.4.1', mac = 'Mac Studio, macOS 27.2.1', heading = 'What goes wrong', engineHeading = 'Meridian Engine version' } = {}) =>
+  `### Steam store link\n\n${store}\n\n### ${heading}\n\n${details || '_No response_'}\n\n### Meridian version\n\n${meridian}\n\n### ${engineHeading}\n\n${engine}\n\n### Mac and macOS\n\n${mac}\n\n### Before you submit\n\n- [x] This issue contains no license key and no email address.\n`;
 
 function repository() {
   let clock = Date.parse('2026-12-11T12:00:00Z');
@@ -97,6 +97,10 @@ test('a submitted form is read by its headings', () => {
   assert.equal(sections(form()).details, '');
 });
 
+test("a form from before Meridian 0.27 names the engine Wine Engine, and is read the same", () => {
+  assert.equal(sections(form({ engineHeading: 'Wine Engine version', engine: '4.4.2' })).engine, '4.4.2');
+});
+
 test('a version is a number with dots, however it is written around it', () => {
   assert.equal(readVersion('0.22.0'), '0.22.0');
   assert.equal(readVersion('Meridian v0.22'), '0.22');
@@ -153,7 +157,7 @@ test('the first report of a problem opens the game one issue, named as Steam nam
   assert.match(game.body, /template=2-runs-with-issues\.yml&title=PEAK&store=https%3A%2F%2Fstore\.steampowered\.com%2Fapp%2F3527290%2F/);
 
   const [filed] = r.comments(game.number);
-  assert.match(filed.body, /^\*\*Runs with issues\*\*, reported by @ada in #1\n\n> Sound crackles\.\n\nMeridian 0\.22\.0 · Wine Engine 4\.4\.1 · Mac Studio, macOS 27\.2\.1\n/);
+  assert.match(filed.body, /^\*\*Runs with issues\*\*, reported by @ada in #1\n\n> Sound crackles\.\n\nMeridian 0\.22\.0 · Meridian Engine 4\.4\.1 · Mac Studio, macOS 27\.2\.1\n/);
   assert.equal(readReport(filed.body).app, '0.22.0');
 
   assert.equal(r.issue(report).state, 'closed');
@@ -238,7 +242,7 @@ test('a report missing what it needs waits for its reporter, and is filed once e
   assert.equal(r.issue(report).state, 'open');
   assert.ok(r.labels(report).includes('needs info'));
   assert.equal(r.comments(report).length, 1, 'asked once, for everything');
-  assert.match(r.comments(report)[0].body, /Steam store link[^]*"Meridian version"[^]*"Wine Engine version"/);
+  assert.match(r.comments(report)[0].body, /Steam store link[^]*"Meridian version"[^]*the engine's version number/);
 
   r.edit(report, form({ details: 'Sound crackles.', engine: 'no idea' }));
   await r.go({ name: 'issues', action: 'edited', issue: report });
@@ -334,7 +338,7 @@ test('an engine fix is judged by the engine version', async () => {
   const game = r.games()[0].number;
   r.say(game, '/fixed engine 4.4.2', 'owner', 'OWNER');
   await r.go({ name: 'issue_comment', action: 'created', issue: game });
-  assert.match(r.comments(game).at(-1).body, /^Fixed in Wine Engine 4\.4\.2\./);
+  assert.match(r.comments(game).at(-1).body, /^Fixed in Meridian Engine 4\.4\.2\./);
 
   r.report('nostart', 'bo', { details: 'Still black.', meridian: '0.24.0', engine: '4.4.1', heading: 'What happens' });
   await r.go();

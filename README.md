@@ -16,7 +16,7 @@ The Meridian app's own source code is not in this repository, and this repositor
 
 Open a [new issue](https://github.com/aftrnd/meridian/issues/new/choose) and pick the form that fits:
 
-- **A game runs well**, **A game runs with issues** or **A game doesn't start**, for a game. Each asks for the game's Steam store link and your Meridian and Wine Engine versions.
+- **A game runs well**, **A game runs with issues** or **A game doesn't start**, for a game. Each asks for the game's Steam store link and your versions of Meridian and the Meridian Engine.
 - **Bug report**, for a part of Meridian itself.
 
 Every game has one issue, named as Steam names the game. A script (`.github/scripts/compat-reports.mjs`) files each report there as a comment and closes the report, so the title you type doesn't matter and a game is never listed twice. A game's issue is open while there is something to fix. When a fix ships, the issue is closed with the version that has it; a problem reported from that version or a later one opens it again. The script also writes every game's counts to `community.json` on the `compat-data` branch.

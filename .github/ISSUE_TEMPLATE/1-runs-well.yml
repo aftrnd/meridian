@@ -31,7 +31,7 @@ body:
   - type: input
     id: engine
     attributes:
-      label: Wine Engine version
+      label: Meridian Engine version
       description: Meridian › Settings › Updates.
       placeholder: 4.4.4
     validations:
