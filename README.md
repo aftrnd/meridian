@@ -7,7 +7,7 @@ Download Meridian, buy a license and get support at **https://meridian.nejack.co
 ## What this repository holds
 
 - **Releases.** Engine releases (`vX.Y.Z-engine`) hold the engine that Meridian downloads and installs by itself, and `meridian-engine-vX.Y.Z-engine-source.zip`: the build scripts and patches at that tag, with the source of the engine's LGPL and GPL parts. App releases (`vX.Y.Z`) hold the Meridian download.
-- **The source that the open-source licenses require:** the scripts that build and package the engine, Meridian's patches to Wine, DXMT, MoltenVK, SPIRV-Cross and DXVK, its fork of DepotDownloader, and its stand-in for Wine's CoreMessaging DLL. The tag for each engine release (for example `v4.4.2-engine`) marks the files that engine was built from.
+- **The source that the open-source licenses require:** the scripts that build and package the engine, Meridian's patches to Wine, DXMT, MoltenVK, SPIRV-Cross and DXVK, its fork of DepotDownloader, and its stand-in for Wine's CoreMessaging DLL. The tag for each engine release (for example `v4.4.4-engine`) marks the files that engine was built from.
 - **The issue tracker:** bug reports, and players' reports of how games run in Meridian, kept as one issue per game.
 
 The Meridian app's own source code is not in this repository, and this repository doesn't take pull requests. Bug reports and reports of how a game runs are welcome as issues.

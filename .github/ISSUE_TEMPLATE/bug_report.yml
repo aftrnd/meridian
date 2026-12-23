@@ -28,7 +28,7 @@ body:
     attributes:
       label: Meridian and engine versions
       description: Meridian › Settings › Updates shows both.
-      placeholder: Meridian 0.22.0, engine 4.4.2
+      placeholder: Meridian 0.26.1, engine 4.4.4
     validations:
       required: true
   - type: input
