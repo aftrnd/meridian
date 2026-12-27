@@ -1,17 +1,17 @@
 {
   "version": 1,
-  "updated": "2026-12-23T16:30:30.026Z",
+  "updated": "2026-12-27T02:58:45.695Z",
   "games": {
     "70": {
       "name": "Half-Life",
       "issue": 7,
       "url": "https://github.com/aftrnd/meridian/issues/7",
       "open": true,
+      "regression": false,
       "runsWell": 0,
       "runsWithIssues": 1,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWithIssues",
         "meridian": "0.26.0",
@@ -23,6 +23,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-13T23:44:10Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 0,
+          "runsWithIssues": 1,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWithIssues",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-13T23:44:10Z"
+          },
+          "tested": {
+            "result": "runsWithIssues",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-13T23:44:10Z"
+          }
+        }
       }
     },
     "313340": {
@@ -30,11 +58,11 @@
       "issue": 21,
       "url": "https://github.com/aftrnd/meridian/issues/21",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -46,6 +74,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-14T02:21:46Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:21:46Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:21:46Z"
+          }
+        }
       }
     },
     "360740": {
@@ -53,11 +109,11 @@
       "issue": 13,
       "url": "https://github.com/aftrnd/meridian/issues/13",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -69,6 +125,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-14T01:43:42Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:43:42Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:43:42Z"
+          }
+        }
       }
     },
     "362890": {
@@ -76,11 +160,11 @@
       "issue": 9,
       "url": "https://github.com/aftrnd/meridian/issues/9",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -92,6 +176,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-14T01:08:17Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:08:17Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:08:17Z"
+          }
+        }
       }
     },
     "511540": {
@@ -99,11 +211,11 @@
       "issue": 23,
       "url": "https://github.com/aftrnd/meridian/issues/23",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -115,6 +227,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-14T02:38:22Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:38:22Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:38:22Z"
+          }
+        }
       }
     },
     "793370": {
@@ -122,11 +262,11 @@
       "issue": 3,
       "url": "https://github.com/aftrnd/meridian/issues/3",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -138,6 +278,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-13T23:29:09Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-13T23:29:09Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-13T23:29:09Z"
+          }
+        }
       }
     },
     "1473350": {
@@ -145,6 +313,7 @@
       "issue": 27,
       "url": "https://github.com/aftrnd/meridian/issues/27",
       "open": false,
+      "regression": false,
       "runsWell": 0,
       "runsWithIssues": 0,
       "doesNotStart": 0,
@@ -152,20 +321,40 @@
         "in": "engine",
         "version": "4.4.4"
       },
-      "regression": false,
       "latest": null,
-      "tested": null
+      "tested": null,
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": {
+            "in": "engine",
+            "version": "4.4.4"
+          },
+          "latest": null,
+          "tested": null
+        }
+      }
     },
     "1846170": {
       "name": "Iron Lung",
       "issue": 15,
       "url": "https://github.com/aftrnd/meridian/issues/15",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -177,6 +366,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-14T01:47:25Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:47:25Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:47:25Z"
+          }
+        }
       }
     },
     "1966720": {
@@ -184,11 +401,11 @@
       "issue": 5,
       "url": "https://github.com/aftrnd/meridian/issues/5",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -200,6 +417,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-13T23:38:22Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-13T23:38:22Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-13T23:38:22Z"
+          }
+        }
       }
     },
     "2475490": {
@@ -207,11 +452,11 @@
       "issue": 25,
       "url": "https://github.com/aftrnd/meridian/issues/25",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -223,6 +468,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-14T02:40:31Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:40:31Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:40:31Z"
+          }
+        }
       }
     },
     "3244220": {
@@ -230,11 +503,11 @@
       "issue": 29,
       "url": "https://github.com/aftrnd/meridian/issues/29",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -246,6 +519,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-18T18:28:05Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:28:05Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:28:05Z"
+          }
+        }
       }
     },
     "3314790": {
@@ -253,11 +554,11 @@
       "issue": 11,
       "url": "https://github.com/aftrnd/meridian/issues/11",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -269,6 +570,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-14T01:37:38Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:37:38Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:37:38Z"
+          }
+        }
       }
     },
     "3339880": {
@@ -276,11 +605,11 @@
       "issue": 37,
       "url": "https://github.com/aftrnd/meridian/issues/37",
       "open": true,
+      "regression": false,
       "runsWell": 0,
       "runsWithIssues": 1,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWithIssues",
         "meridian": "0.26.1",
@@ -292,6 +621,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-21T20:12:47Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 0,
+          "runsWithIssues": 1,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWithIssues",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-21T20:12:47Z"
+          },
+          "tested": {
+            "result": "runsWithIssues",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-21T20:12:47Z"
+          }
+        }
       }
     },
     "3588490": {
@@ -299,11 +656,11 @@
       "issue": 31,
       "url": "https://github.com/aftrnd/meridian/issues/31",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -315,6 +672,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-18T18:28:40Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:28:40Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:28:40Z"
+          }
+        }
       }
     },
     "3602570": {
@@ -322,11 +707,11 @@
       "issue": 35,
       "url": "https://github.com/aftrnd/meridian/issues/35",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -338,6 +723,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-18T18:36:35Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:36:35Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:36:35Z"
+          }
+        }
       }
     },
     "3618030": {
@@ -345,11 +758,11 @@
       "issue": 33,
       "url": "https://github.com/aftrnd/meridian/issues/33",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -361,6 +774,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-18T18:35:36Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:35:36Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-18T18:35:36Z"
+          }
+        }
       }
     },
     "4197610": {
@@ -368,11 +809,11 @@
       "issue": 17,
       "url": "https://github.com/aftrnd/meridian/issues/17",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.0",
@@ -384,6 +825,34 @@
         "meridian": "0.26.0",
         "engine": "4.4.2",
         "at": "2026-12-14T01:50:31Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:50:31Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.0",
+            "engine": "4.4.2",
+            "at": "2026-12-14T01:50:31Z"
+          }
+        }
       }
     },
     "4925300": {
@@ -391,11 +860,11 @@
       "issue": 19,
       "url": "https://github.com/aftrnd/meridian/issues/19",
       "open": false,
+      "regression": false,
       "runsWell": 1,
       "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
-      "regression": false,
       "latest": {
         "result": "runsWell",
         "meridian": "0.26.1",
@@ -407,6 +876,34 @@
         "meridian": "0.26.1",
         "engine": "4.4.2",
         "at": "2026-12-14T02:17:13Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
+        },
+        "legacy": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:17:13Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.26.1",
+            "engine": "4.4.2",
+            "at": "2026-12-14T02:17:13Z"
+          }
+        }
       }
     }
   }
