@@ -1,0 +1,72 @@
+dxmt: NVIDIA's path is for a chip that can test depth bounds.
+
+With DXMT_ENABLE_NVEXT=1 an Unreal game takes NVIDIA's path and draws its scene
+with the depth bounds test (patch 0013). Metal's comes with the M5 (Apple10 in
+Apple's feature table); the patch asked for the macOS version instead, and on
+every M1 to M4 the scene of every Unreal game stayed black (5.0.0, Dec 26 2026,
+seen on an M3 Pro). Meridian 0.28.1 asks for the path on an M5 or later alone;
+now DXMT itself refuses it anywhere else, and says so in the log.
+
+Test: run-olderchip.sh, which tells the engine that the chip is an M3 and
+writes down what Metal is asked for that an M3 lacks. The depth bounds test was
+on that list and is not any more.
+
+--- a/src/dxgi/dxgi.cpp
++++ b/src/dxgi/dxgi.cpp
+@@ -13,6 +13,19 @@
+ #ifdef _WIN32
+ std::once_flag nvext_init;
+ 
++// What NVIDIA's path asks of the chip: Unreal draws with the depth bounds test there, whatever NVAPI answers, and
++// Metal has that test from the M5 on (Apple10). On an M1 to M4 everything it draws with it stayed black.
++static bool WantsVendorExtensionNV() {
++  if (env::getEnvVar("DXMT_ENABLE_NVEXT") != "1")
++    return false;
++  auto pool = WMT::MakeAutoreleasePool();
++  auto devices = WMT::CopyAllDevices();
++  if (devices.count() && devices.object(0).supportsFamily(WMTGPUFamilyApple10))
++    return true;
++  Logger::info("Vendor extension not enabled: NVEXT needs an M5 or later");
++  return false;
++}
++
+ static void InitializeVendorExtensionNV() {
+ #ifdef __i386__
+   return;
+@@ -32,7 +45,7 @@
+                       nullptr, 0, KEY_ALL_ACCESS, nullptr, &key3, nullptr)) {
+     goto cleanup;
+   }
+-  if (env::getEnvVar("DXMT_ENABLE_NVEXT") != "1") {
++  if (!WantsVendorExtensionNV()) {
+     RegDeleteValueW(key1, name1);
+     RegDeleteValueW(key2, name1);
+     RegDeleteValueW(key3, name2);
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -158,13 +158,8 @@
+                                                float fMaxDepth) {
+   if (!pDeviceOrContext || (bEnable && !(fMinDepth <= fMaxDepth)))
+     return NVAPI_INVALID_ARGUMENT;
+-  // Metal can do it from macOS 26 on, which calls itself 16 in a program built for an older one.
+-  static const bool supported = [] {
+-    uint64_t macos = 0;
+-    WMTGetOSVersion(&macos, nullptr, nullptr);
+-    return macos >= 16;
+-  }();
+-  if (!supported)
++  // not on a chip without the test, see dxgi.cpp
++  if (FAILED(DXGIGetDebugInterface1(0, DXMT_NVEXT_GUID, nullptr)))
+     return NVAPI_NOT_SUPPORTED;
+   auto context = GetD3D11ContextExt(pDeviceOrContext);
+   if (!context)
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1668,6 +1668,7 @@
+   WMTGPUFamilyApple7 = 1007,
+   WMTGPUFamilyApple8 = 1008,
+   WMTGPUFamilyApple9 = 1009,
++  WMTGPUFamilyApple10 = 1010,
+   WMTGPUFamilyMac1 = 2001,
+   WMTGPUFamilyMac2 = 2002,
+   WMTGPUFamilyCommon1 = 3001,

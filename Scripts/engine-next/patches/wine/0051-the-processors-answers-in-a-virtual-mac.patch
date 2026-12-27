@@ -1,0 +1,121 @@
+ntdll: What the processor can do, in a virtual Mac too.
+
+Patch 0001 takes the ARM64 ID registers from Apple's Hypervisor framework. In a
+virtual Mac the framework answers nothing, CTR_EL0 is then not answered either,
+and every x86 program ends with an illegal instruction (GitHub's M2 runner,
+macOS 27.0.1, Dec 26 2026). When it is silent, CTR_EL0 is what every Apple
+silicon has, and the features FEX looks for come from hw.optional.arm.
+
+Compared with the framework's own answers on an M5: nothing is offered that is
+not there. WFxT and CSSC are left out, as the framework hides them too.
+
+Test: OLDER_CHIP_SILENT=1 with test/olderchip.m (the framework answers nothing),
+in run-olderchip.sh: a bottle, a 64-bit and a 32-bit program, the registers and
+the rounding of floating point. Every one ended at once before.
+
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -2152,7 +2152,79 @@
+     { 0x403a, HV_FEATURE_REG_ID_AA64MMFR2_EL1 },
+     { 0x5801, HV_FEATURE_REG_CTR_EL0 },
+ };
++
++/***********************************************************************
++ *           get_guest_id_reg
++ *
++ * Inside a virtual machine the Hypervisor framework has no answer. There the
++ * values are put together from the features that macOS lists, the later one of
++ * a field counting; only what the framework reports on a real Mac is asked for.
++ * CTR_EL0 is an M1's: later chips have the same line sizes, and new code that
++ * is made visible the M1's way is right on all of them.
++ */
++static BOOL get_guest_id_reg( WORD reg, ULONG64 *value )
++{
++    static const struct
++    {
++        WORD        reg;
++        BYTE        shift;
++        BYTE        level;
++        const char *name;
++    }
++    features[] =
++    {
++        { 0x4020, 16, 1, "hw.optional.arm.FEAT_FP16" },
++        { 0x4020, 20, 1, "hw.optional.arm.FEAT_FP16" },
++        { 0x4020, 48, 1, "hw.optional.arm.FEAT_DIT" },
++        { 0x4030, 4,  1, "hw.optional.arm.FEAT_AES" },
++        { 0x4030, 4,  2, "hw.optional.arm.FEAT_PMULL" },
++        { 0x4030, 8,  1, "hw.optional.arm.FEAT_SHA1" },
++        { 0x4030, 12, 1, "hw.optional.arm.FEAT_SHA256" },
++        { 0x4030, 12, 2, "hw.optional.arm.FEAT_SHA512" },
++        { 0x4030, 16, 1, "hw.optional.armv8_crc32" },
++        { 0x4030, 20, 2, "hw.optional.arm.FEAT_LSE" },
++        { 0x4030, 28, 1, "hw.optional.arm.FEAT_RDM" },
++        { 0x4030, 32, 1, "hw.optional.arm.FEAT_SHA3" },
++        { 0x4030, 44, 1, "hw.optional.arm.FEAT_DotProd" },
++        { 0x4030, 48, 1, "hw.optional.arm.FEAT_FHM" },
++        { 0x4030, 52, 1, "hw.optional.arm.FEAT_FlagM" },
++        { 0x4030, 52, 2, "hw.optional.arm.FEAT_FlagM2" },
++        { 0x4031, 0,  1, "hw.optional.arm.FEAT_DPB" },
++        { 0x4031, 0,  2, "hw.optional.arm.FEAT_DPB2" },
++        { 0x4031, 12, 1, "hw.optional.arm.FEAT_JSCVT" },
++        { 0x4031, 16, 1, "hw.optional.arm.FEAT_FCMA" },
++        { 0x4031, 20, 1, "hw.optional.arm.FEAT_LRCPC" },
++        { 0x4031, 20, 2, "hw.optional.arm.FEAT_LRCPC2" },
++        { 0x4031, 32, 1, "hw.optional.arm.FEAT_FRINTTS" },
++        { 0x4031, 36, 1, "hw.optional.arm.FEAT_SB" },
++        { 0x4031, 44, 1, "hw.optional.arm.FEAT_BF16" },
++        { 0x4031, 52, 1, "hw.optional.arm.FEAT_I8MM" },
++        { 0x4032, 4,  1, "hw.optional.arm.FEAT_RPRES" },
++        { 0x4039, 44, 1, "hw.optional.arm.FEAT_AFP" },
++        { 0x403a, 32, 1, "hw.optional.arm.FEAT_LSE2" },
++    };
++    BOOL ret = FALSE;
++    unsigned int i;
+ 
++    if (reg == 0x5801)
++    {
++        *value = 0x8444c004;
++        return TRUE;
++    }
++    for (i = 0, *value = 0; i < ARRAY_SIZE(features); i++)
++    {
++        int set = 0;
++        size_t size = sizeof(set);
++
++        if (features[i].reg != reg) continue;
++        ret = TRUE;
++        if (sysctlbyname( features[i].name, &set, &size, NULL, 0 ) || !set) continue;
++        *value &= ~((ULONG64)0xf << features[i].shift);
++        *value |= (ULONG64)features[i].level << features[i].shift;
++    }
++    return ret;
++}
++
+ /***********************************************************************
+  *           get_host_id_reg
+  *
+@@ -2171,19 +2243,19 @@
+     if (!framework)
+     {
+         if (!(framework = dlopen( "/System/Library/Frameworks/Hypervisor.framework/Hypervisor", RTLD_LAZY )))
+-            return FALSE;
++            return get_guest_id_reg( reg, value );
+         create_config = dlsym( framework, "hv_vcpu_config_create" );
+         get_feature_reg = dlsym( framework, "hv_vcpu_config_get_feature_reg" );
+     }
+-    if (!create_config || !get_feature_reg) return FALSE;
++    if (!create_config || !get_feature_reg) return get_guest_id_reg( reg, value );
+ 
+     for (i = 0; i < ARRAY_SIZE(host_id_regs); i++) if (host_id_regs[i].reg == reg) break;
+     if (i == ARRAY_SIZE(host_id_regs)) return FALSE;
+ 
+-    if (!(config = create_config())) return FALSE;
++    if (!(config = create_config())) return get_guest_id_reg( reg, value );
+     ret = get_feature_reg( config, host_id_regs[i].feature, &val );
+     os_release( config );
+-    if (ret != HV_SUCCESS) return FALSE;
++    if (ret != HV_SUCCESS) return get_guest_id_reg( reg, value );
+     *value = val;
+     return TRUE;
+ }

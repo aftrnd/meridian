@@ -87,6 +87,13 @@ make_rosetta_bottle() {
     ln -sfn ../drive_c "$ROSETTA_BOTTLE/dosdevices/c:"
     ln -sfn / "$ROSETTA_BOTTLE/dosdevices/z:"
 }
+# LEGACY=1 runs a test of the next engine on the Rosetta engine instead, in a
+# bottle of its own beside the test's.
+if [ -n "${LEGACY:-}" ]; then
+    ROSETTA_BOTTLE="$NEXT_BOTTLE-legacy"; NEXT_BOTTLE="$ROSETTA_BOTTLE"
+    make_rosetta_bottle
+    next() { local program="$1"; [ "$program" != wine ] || program=wine64; rosetta "$program" "${@:2}"; }
+fi
 start_engines() {
     make_rosetta_bottle
     next wine cmd /c exit

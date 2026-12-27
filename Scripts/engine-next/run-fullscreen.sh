@@ -37,7 +37,9 @@ say "Building the test"
 "$LLVM_MINGW/bin/i686-w64-mingw32-clang" -O2 -o "$OUT/fullscreen9.exe" "$HERE/test/fullscreen9.c" -ld3d9 -luser32
 xcrun swiftc -O -o "$OUT/screen" "$HERE/test/screen.swift"
 
-[ -d "$NEXT_BOTTLE" ] || { say "Making the bottle"; next wine wineboot -i > "$OUT/bottle.log" 2>&1; }
+# As Meridian makes one: that Wine ends before the settings are written. A
+# desktop that was there first would go on without RetinaMode.
+[ -d "$NEXT_BOTTLE" ] || { say "Making the bottle"; next wine wineboot -i > "$OUT/bottle.log" 2>&1; next wineserver -k 2> /dev/null || true; next wineserver -w; }
 for value in RetinaMode CaptureDisplaysForFullscreen; do
     next wine reg add 'HKCU\Software\Wine\Mac Driver' /v "$value" /d y /f > /dev/null 2>&1
 done

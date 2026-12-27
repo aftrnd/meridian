@@ -1,0 +1,105 @@
+dxmt: An HDR picture is as bright as its numbers say.
+
+DXMT multiplied an HDR picture by the brightness the display has to spare now
+over the most it ever has. macOS already takes 1.0 for normal white, so that
+made it darker the better the display: 100 nits, normal white, came out at half
+on a Studio Display and nearly black on a MacBook Pro's, whose range is 16
+times normal white (Dec 26 2026).
+
+100 nits are now the display's normal white, whatever its range, which is what
+the numbers mean in both formats (PQ, and scRGB where 1.0 is 80 nits). What is
+brighter than the display can show now is brought down into its range the way
+BT.2390 does it, so highlights keep their shape; it did that for one format and
+with the wrong range. Black stays black.
+
+Test: run-hdr.sh, which reads the brightness of nine fields from the picture
+macOS shows, on this display and with a MacBook Pro's range pretended. SDR is
+unchanged.
+
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -132,32 +132,30 @@
+                                                    : nullptr;
+   if (unlikely(!pso_valid.test_and_set())) {
+     frame_presented_.wait(frame_requested_);
+-    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
++    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr, sample_count_ > 1, gamma_version_ != 0);
+     layer_.setProps(layer_props_);
+     layer_.setColorSpace(final_colorspace);
+   }
+ 
+   DXMTPresentMetadata metadata;
+ 
+-  metadata.edr_scale = 1.0;
+-  metadata.max_content_luminance = 10000;
+-  metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
+-
+-  if (is_hdr) {
+-    metadata.edr_scale = display_edr_value_.maximum_edr_color_component_value /
+-                display_edr_value_.maximum_potential_edr_color_component_value;
+-
+-    if (hdr_metadata) {
+-      metadata.max_content_luminance = std::max<uint32_t>(
+-          {(uint32_t)metadata.max_display_luminance, hdr_metadata->max_content_light_level,
+-           hdr_metadata->max_mastering_luminance, hdr_metadata->max_frame_average_light_level}
+-      );
+-    }
++  // 100 nits of an HDR picture are the screen's normal white, as macOS has it for an HDR10 layer, however bright the
++  // screen is set. The rest goes into the range above that, as far as the screen has any right now (its "current"
++  // value: 1 while it has none), and the shader rolls off what is brighter still. The picture used to be multiplied by
++  // the current over the largest possible range: 1/16 on a MacBook Pro's screen that had no extra range yet, 1/2 on a
++  // Studio Display.
++  metadata.edr_scale = final_colorspace == WMTColorSpaceHDR_scRGB ? 0.8 : 1.0; // scRGB's 1.0 is 80 nits
++  metadata.max_display_luminance = std::max(display_edr_value_.maximum_edr_color_component_value, 1.0f) * 100;
++  // The game was told the largest range (DXGI_OUTPUT_DESC1), and many draw up to 1000 nits whatever they are told.
++  metadata.max_content_luminance =
++      std::max(display_edr_value_.maximum_potential_edr_color_component_value * 100, 1000.0f);
++  if (is_hdr && hdr_metadata) {
++    metadata.max_content_luminance = std::max<float>(
++        {metadata.max_content_luminance, (float)hdr_metadata->max_content_light_level,
++         (float)hdr_metadata->max_mastering_luminance, (float)hdr_metadata->max_frame_average_light_level}
++    );
+   }
+ 
+-  if (final_colorspace == WMTColorSpaceHDR_scRGB)
+-    metadata.edr_scale *= 0.8;
+-
+   return {metadata, ++frame_requested_, this};
+ }
+ 
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -284,7 +284,7 @@
+   E = (E - pq_Lb) / pqdiff_LwLb;
+   float KS = 1.5 * max_lum - 0.5;
+   float b = min_lum;
+-  if (E >= KS) {
++  if (E >= KS && KS < 1) { // from 1 on the display shows all there is
+     float T = (E - KS) /  (1 - KS);
+     float T_2 = T * T;
+     float T_3 = T_2 * T;
+@@ -351,18 +351,13 @@
+   else if (present_with_hdr_metadata)
+     output_rgb = output_rgb * 80; // to nits
+   if (present_with_hdr_metadata) {
+-    // tone mapping: BT.2408 EETF + maxRGB
++    // tone mapping: BT.2408 EETF + maxRGB, black staying black; scRGB's negative values are colors outside sRGB
+     float max_content_luminance = meta.max_content_luminance;
+-    float min_content_luminance = 1; // in case of division by 0
+-    float max_display_luminance = meta.max_display_luminance;
+-    float min_display_luminance = 0;
+-    float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
+-    float3 clamped_pq = linear_to_pq(clamped);
+-    float maxRGB = max3(clamped_pq.x, clamped_pq.y, clamped_pq.z);
+-    float maxRGB2 = EETF(
+-      maxRGB, max_content_luminance, min_content_luminance, max_display_luminance, min_display_luminance
+-    );
+-    output_rgb = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB) * clamped;
++    float3 clamped = min(output_rgb, float3(max_content_luminance));
++    float maxRGB = max3(clamped.x, clamped.y, clamped.z);
++    if (maxRGB > 1)
++      clamped *= pq_to_linear(EETF(linear_to_pq(maxRGB), max_content_luminance, 0, meta.max_display_luminance, 0)) / maxRGB;
++    output_rgb = clamped;
+   }
+   output_rgb *= edr_scale;
+   if (present_hdr_pq)

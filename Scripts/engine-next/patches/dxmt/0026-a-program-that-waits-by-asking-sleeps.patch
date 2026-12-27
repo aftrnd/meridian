@@ -1,0 +1,113 @@
+dxmt: A program that waits by asking sleeps until the GPU is done.
+
+Unreal Engine waits for a frame on Direct3D 11 by calling GetData for an event
+query until the answer is yes. While the GPU is the limit that goes on for most
+of the frame: Far Far West on an M3 Pro asked 223,000 times a frame (middle of
+13,928 frames, Dec 27 2026), and one of its five fast processor cores did
+nothing else.
+
+Once a query has been asked for 64 times and the program comes straight back
+with the same question (within 20 us), GetData waits for the event itself, a
+millisecond at most, and answers as soon as the GPU is done. A program that asks
+in passing, with other work in between, is answered at once as before. The frame
+recorder counts the wait with the other waits for the GPU's results.
+
+Test: run-polled.sh.
+
+--- a/src/d3d11/d3d11_query.hpp
++++ b/src/d3d11/d3d11_query.hpp
+@@ -2,6 +2,7 @@
+ #include "com/com_guid.hpp"
+ #include "d3d11_device_child.hpp"
+ #include "dxmt_occlusion_query.hpp"
++#include "dxmt_statistics.hpp"
+ #include "log/log.hpp"
+ #include "../d3d10/d3d10_query.hpp"
+ 
+@@ -116,10 +117,16 @@
+ };
+ 
+ constexpr size_t kEventStallThreshold = 64;
++// Asked again sooner than this, a program does nothing but ask.
++constexpr auto kEventAskedInALoop = std::chrono::microseconds(20);
+ 
+ struct MTLD3D11EventQuery : public ID3D11Query1 {
+   virtual void Issue(uint64_t current_seq_id) = 0;
+   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
++  // Has the program come straight back with the same question?
++  virtual bool AskedInALoop(clock::time_point now) = 0;
++  virtual void Answered(clock::time_point now) = 0;
++  virtual uint64_t SignaledAt() = 0;
+ };
+ 
+ template <typename DataType>
+@@ -154,10 +161,23 @@
+     return EventState::Stall;
+   };
+ 
++  bool AskedInALoop(clock::time_point now) override {
++    return now - answered < kEventAskedInALoop;
++  }
++
++  void Answered(clock::time_point now) override {
++    answered = now;
++  }
++
++  uint64_t SignaledAt() override {
++    return should_be_signaled_at;
++  }
++
+ private:
+   QueryState state = QueryState::Undefined;
+   uint32_t stall_counter = 0;
+   uint64_t should_be_signaled_at = 0;
++  clock::time_point answered{};
+ };
+ 
+ class MTLD3D11OcclusionQuery : public ID3D11Query1 {
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -421,6 +421,7 @@
+       return E_INVALIDARG;
+ 
+     HRESULT hr = S_FALSE;
++    MTLD3D11EventQuery *stalled = nullptr;
+ 
+     D3D11_QUERY_DESC desc;
+     ((ID3D11Query *)pAsync)->GetDesc(&desc);
+@@ -432,6 +433,7 @@
+         break;
+       case EventState::Stall:
+         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
++        stalled = static_cast<MTLD3D11EventQuery *>(pAsync);
+         break;
+       case EventState::Signaled:
+         hr = S_OK;
+@@ -488,6 +490,27 @@
+       cmd_queue.CurrentFrameStatistics().event_stall++;
+       Flush();
+     }
++    // A program that waits by asking (Unreal does, for every frame while the
++    // GPU is the limit) would keep a processor core busy for all of that time.
++    // It sleeps here until the GPU is done, a millisecond at most, and has its
++    // answer at once. One that does something between two questions never waits.
++    if (stalled) {
++      auto t0 = clock::now();
++      if (stalled->AskedInALoop(t0)) {
++        cmd_queue.event.waitUntilSignaledValue(stalled->SignaledAt(), 1);
++        if (stalled->CheckEventState(cmd_queue.SignaledEventSeqId()) == EventState::Signaled) {
++          hr = S_OK;
++          if (pData && desc.Query == D3D11_QUERY_EVENT)
++            *static_cast<BOOL *>(pData) = TRUE;
++        }
++        auto t1 = clock::now();
++        auto &statistics = cmd_queue.CurrentFrameStatistics();
++        statistics.sync_count++;
++        statistics.sync_interval += (t1 - t0);
++        t0 = t1;
++      }
++      stalled->Answered(t0);
++    }
+     return hr;
+   }
+ 

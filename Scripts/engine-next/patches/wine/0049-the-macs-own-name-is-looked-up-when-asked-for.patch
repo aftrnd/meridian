@@ -1,0 +1,124 @@
+dnsapi, wineboot: The Mac's own name is looked up when it is asked for.
+
+Wine asked macOS for the addresses of the Mac's own name (getaddrinfo) in two
+places at every start of a bottle: in dnsapi, as the library was loaded and so
+with the loader's lock held, and in wineboot, for the name's domain. On a
+network whose name server takes the question and never answers, that is 30 s
+each, and every program that loads anything waits with them: three services
+gave up, and the bottle took 95 s to make instead of 5 (Dec 26 2026; the same
+wait on GitHub's virtual Macs, 72 to 79 s). It came back at every start.
+
+dnsapi keeps the name alone while it is loaded and looks for the addresses at
+the first question that needs them. wineboot asks in a thread and waits one
+second at most; without an answer the name has no domain, as with any answer
+that has none.
+
+Test: run-slowname.sh, a library that makes the lookup of the Mac's own name
+take 30 s. A new bottle in 95 s before, in 6 now, its next start in 1; the
+values Hostname and Domain are as before when the answer comes.
+
+--- a/dlls/dnsapi/query.c
++++ b/dlls/dnsapi/query.c
+@@ -805,8 +805,16 @@
+     IP6_ADDRESS ip6;
+ } hostinfo;
+ 
++/* Meridian: called while the dll loads, so only the name, which needs no lookup */
+ void init_hostinfo( void )
+ {
++    struct get_hostinfo_params params = { .name = hostinfo.name };
++
++    RESOLV_CALL( get_hostinfo, &params );
++}
++
++static BOOL WINAPI resolve_hostinfo( INIT_ONCE *once, void *param, void **context )
++{
+     struct get_hostinfo_params params;
+ 
+     params.name  = hostinfo.name;
+@@ -814,14 +822,17 @@
+     params.ip4   = &hostinfo.ip4;
+     params.ip6   = &hostinfo.ip6;
+     RESOLV_CALL( get_hostinfo, &params );
++    return TRUE;
+ }
+ 
+ static DNS_STATUS do_query_hostname( const char *name, WORD type, DNS_RECORDA **result )
+ {
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+     static const IP6_ADDRESS ip6_zero;
+     DNS_RRSET rrset;
+     DNS_RECORDA *rec;
+ 
++    InitOnceExecuteOnce( &once, resolve_hostinfo, NULL, NULL );
+     DNS_RRSET_INIT( rrset );
+     switch (type)
+     {
+--- a/dlls/dnsapi/libresolv.c
++++ b/dlls/dnsapi/libresolv.c
+@@ -333,12 +333,13 @@
+     struct sockaddr_in6 *ip6;
+ 
+     *params->name  = 0;
++    if (gethostname( params->name, DNS_MAX_NAME_LENGTH )) return map_h_errno( h_errno );
++    if (!params->cname) return ERROR_SUCCESS;  /* only the name was asked for */
++
+     *params->cname = 0;
+     *params->ip4   = 0;
+     memset( params->ip6, 0, sizeof(*params->ip6) );
+ 
+-    if (gethostname( params->name, DNS_MAX_NAME_LENGTH )) return map_h_errno( h_errno );
+-
+     if (!getaddrinfo( params->name, NULL, &hints, &result ))
+     {
+         if (result->ai_canonname) strcpy( params->cname, result->ai_canonname );
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -837,25 +837,40 @@
+         RegCloseKey( key );
+ }
+ 
++/* Meridian: the lookup has a thread of its own, which is left behind when no answer comes */
++static struct { char name[256], canonical[256]; } own_name;
++
++static DWORD WINAPI look_up_own_name( void *arg )
++{
++    struct addrinfo hints = {0}, *res;
++
++    hints.ai_flags = AI_CANONNAME | AI_DNS_ONLY;
++    if (getaddrinfo( own_name.name, NULL, &hints, &res )) return 1;
++    if (res->ai_canonname && stricmp( res->ai_canonname, "localhost" ))
++        lstrcpynA( own_name.canonical, res->ai_canonname, sizeof(own_name.canonical) );
++    freeaddrinfo( res );
++    return 0;
++}
++
+ /* create the ComputerName registry keys */
+ static void create_computer_name_keys(void)
+ {
+-    struct addrinfo hints = {0}, *res;
+     char *dot, buffer[256], *name = buffer;
+     HKEY key, subkey;
++    HANDLE thread;
+ 
+     if (gethostname( buffer, sizeof(buffer) )) return;
+-    hints.ai_flags = AI_CANONNAME | AI_DNS_ONLY;
+-    if (getaddrinfo( buffer, NULL, &hints, &res ) != 0)
+-        res = NULL;
+-    else if (res->ai_canonname && stricmp( res->ai_canonname, "localhost" ) != 0)
+-        name = res->ai_canonname;
++    strcpy( own_name.name, buffer );
++    if ((thread = CreateThread( NULL, 0, look_up_own_name, NULL, 0, NULL )))
++    {
++        if (!WaitForSingleObject( thread, 1000 ) && own_name.canonical[0]) name = own_name.canonical;
++        CloseHandle( thread );
++    }
+     dot = strchr( name, '.' );
+     if (dot) *dot++ = 0;
+     else dot = name + strlen(name);
+     SetComputerNameExA( ComputerNamePhysicalDnsDomain, dot );
+     SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
+-    if (res) freeaddrinfo( res );
+ 
+     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\ComputerName", &key ))
+         return;
