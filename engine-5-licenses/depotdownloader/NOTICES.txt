@@ -1,0 +1,20 @@
+# component	version	license	source
+DepotDownloader	b2b7e975adb8 + meridian-task1.patch	GPL-2.0	https://github.com/SteamRE/DepotDownloader/archive/b2b7e975adb8f09f0e2592484f06d28f6c8683ed.tar.gz
+Microsoft.AspNetCore.App.Ref	9.0.20	MIT	https://github.com/dotnet/aspnetcore/archive/4e6235b8f9af12335ecd58a0a06b8f4105af2de0.tar.gz
+Microsoft.AspNetCore.App.Runtime.osx-arm64	9.0.20	MIT	https://github.com/dotnet/aspnetcore/archive/4e6235b8f9af12335ecd58a0a06b8f4105af2de0.tar.gz
+Microsoft.NET.ILLink.Tasks	9.0.20	MIT	https://github.com/dotnet/runtime/archive/3879076d9a06ce098d37c3882fb1845a6627335b.tar.gz
+Microsoft.NETCore.App.Host.osx-arm64	9.0.20	MIT	https://github.com/dotnet/runtime/archive/3879076d9a06ce098d37c3882fb1845a6627335b.tar.gz
+Microsoft.NETCore.App.Ref	9.0.20	MIT	https://github.com/dotnet/runtime/archive/3879076d9a06ce098d37c3882fb1845a6627335b.tar.gz
+Microsoft.NETCore.App.Runtime.osx-arm64	9.0.20	MIT	https://github.com/dotnet/runtime/archive/3879076d9a06ce098d37c3882fb1845a6627335b.tar.gz
+Microsoft.Win32.SystemEvents	6.0.0	MIT	https://github.com/dotnet/runtime/archive/4822e3c3aa77eb82b2fb33c9321f923cf11ddde6.tar.gz
+Microsoft.Windows.CsWin32	0.3.296	MIT	https://github.com/microsoft/CsWin32/archive/7db75b497180ccd9ca3d7436986d1fd3b025046f.tar.gz
+Microsoft.Windows.SDK.Win32Docs	0.1.42-alpha	https://aka.ms/WinSDKLicenseURL	https://github.com/microsoft/win32metadata
+Microsoft.Windows.SDK.Win32Metadata	70.0.11-preview	see sdk_license.txt	https://github.com/microsoft/win32metadata
+Microsoft.Windows.WDK.Win32Metadata	0.13.25-experimental	see sdk_license.txt	https://github.com/microsoft/wdkmetadata
+protobuf-net	3.2.56	Apache-2.0	https://github.com/protobuf-net/protobuf-net/archive/dfdfce61a739cfd76f05fcdacf8a4b3b9e94e684.tar.gz
+protobuf-net.Core	3.2.56	Apache-2.0	https://github.com/protobuf-net/protobuf-net/archive/dfdfce61a739cfd76f05fcdacf8a4b3b9e94e684.tar.gz
+QRCoder	1.8.0	MIT	https://github.com/Shane32/QRCoder/archive/443d5a1f76debf203b1e252efee6996a15d41f5c.tar.gz
+SteamKit2	3.4.0	LGPL-2.1-only	https://github.com/SteamRE/SteamKit/archive/1c7bc9c41a529e8fbb1e6890f1e4dbcdc5200cb7.tar.gz
+System.Drawing.Common	6.0.0	MIT	https://github.com/dotnet/runtime/archive/4822e3c3aa77eb82b2fb33c9321f923cf11ddde6.tar.gz
+System.IO.Hashing	10.0.1	MIT	https://github.com/dotnet/dotnet/archive/fad253f51b461736dfd3cd9c15977bb7493becef.tar.gz
+ZstdSharp.Port	0.8.7	MIT	https://github.com/oleg-st/ZstdSharp/archive/0ee6121aaa173b42e68d3c6c8816a68e910e0557.tar.gz

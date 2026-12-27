@@ -1,0 +1,112 @@
+Meridian engine v5.0.0-engine: its parts, their licenses and their sources
+
+Every part is open source and built from source. The scripts that build the
+engine, and every change Meridian makes to a part, are published with each
+release: https://github.com/aftrnd/meridian, in Scripts/engine-next
+This engine's are at
+    https://github.com/aftrnd/meridian/tree/v5.0.0-engine/Scripts/engine-next
+The complete source of the LGPL and GPL parts is in meridian-engine-v5.0.0-engine-source.zip, beside
+this engine at
+    https://github.com/aftrnd/meridian/releases/tag/v5.0.0-engine
+
+Wine 12.0-rc2
+    License: LGPL-2.1-or-later
+    Source: https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz
+    Changed by Meridian: 48 patches in Scripts/engine-next/patches/wine
+    Texts: wine/
+    Contains: code from other projects, each with its notice in wine/NOTICES.md
+    Contains: libraries built into its modules, FFmpeg 8.1.1 (LGPL-2.1-or-later) and vkd3d (LGPL-2.1-or-later) among them: wine/libs-*
+
+FEX-2612.1 (89de358992ff), as xtajit64.dll and xtajit.dll
+    License: MIT
+    Source: https://github.com/FEX-Emu/FEX.git
+    Changed by Meridian: 24 patches in Scripts/engine-next/patches/fex
+    Texts: fex/
+    Contains: Berkeley SoftFloat 3e, parts of VIXL, and cephes (BSD), fmt, tiny-json, unordered_dense and cpp-optparse (MIT), xxHash (BSD-2-Clause), rpmalloc (0BSD or public domain), range-v3 (BSL-1.0), and headers of Wine's (LGPL-2.1-or-later, the text is in wine/)
+    Contains: libarm64ecfex.so and libwow64fex.so, its helpers on the Mac's side, are Meridian's own (MIT): Scripts/engine-next/fex
+
+DXMT v0.81 (ca4f7fb1865e): Direct3D 10 and 11
+    License: LGPL-2.1-or-later
+    Source: https://github.com/3Shain/dxmt.git
+    Changed by Meridian: 23 patches in Scripts/engine-next/patches/dxmt
+    Texts: dxmt/
+    Contains: NVIDIA's NVAPI headers d08488fcc82e and Microsoft's DXBC parser (MIT), code from DXVK (zlib), MinGW-w64's and Wine's DirectX headers, SHA-1 by Steve Reid and generator by Sy Brand (public domain)
+
+LLVM 15.0.7, inside DXMT's winemetal.so
+    License: Apache-2.0 WITH LLVM-exception
+    Source: https://github.com/llvm/llvm-project.git
+    Texts: llvm/
+
+DXVK v3.2.1 (83247ae03db7): Direct3D 8 and 9
+    License: Zlib
+    Source: https://github.com/doitsujin/dxvk.git
+    Changed by Meridian: 3 patches in Scripts/engine-next/patches/dxvk
+    Texts: dxvk/
+    Contains: dxbc-spirv 2ecf5bc90a18 and libdisplay-info e31831929007 (MIT), headers of SPIR-V and Vulkan (MIT), OpenVR (BSD-3-Clause) and MinGW-w64
+    Contains: a picture of the letters of Source Code Pro by Adobe, for its overlay (SIL Open Font License 1.1, https://github.com/adobe-fonts/source-code-pro)
+
+Mesa 2cb8e8d37358, its KosmicKrisp driver: Vulkan
+    License: MIT
+    Source: https://gitlab.freedesktop.org/mesa/mesa.git
+    Changed by Meridian: 7 patches in Scripts/engine-next/patches/mesa
+    Texts: mesa/
+    Contains: xxHash (BSD-2-Clause), Berkeley SoftFloat (BSD-3-Clause), C11 threads by yohhoy (BSL-1.0), Khronos headers (MIT or Apache-2.0)
+    Contains: code of many authors, each under the license its file names: mesa/copyright-lines.txt
+
+FreeType 2.15.0
+    License: FTL
+    Source: https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
+    Texts: freetype/
+    Contains: zlib (Zlib) and the BDF and PCF drivers (MIT-style)
+    Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.
+
+GnuTLS 3.8.14
+    License: LGPL-2.1-or-later
+    Source: https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz
+    Texts: gnutls/
+    Contains: libunistring (LGPL-3.0-or-later or GPL-2.0-or-later, the texts are in nettle/), inih and CRYPTOGAMS (BSD-3-Clause)
+
+Nettle 3.10.2, with libhogweed
+    License: LGPL-3.0-or-later or GPL-2.0-or-later
+    Source: https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz
+    Texts: nettle/
+
+GMP 6.3.0
+    License: LGPL-3.0-or-later or GPL-2.0-or-later
+    Source: https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+    Texts: gmp/
+
+libtasn1 4.21.0
+    License: LGPL-2.1-or-later
+    Source: https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz
+    Texts: libtasn1/
+
+GLib 2.88.4
+    License: LGPL-2.1-or-later
+    Source: https://download.gnome.org/sources/glib/2.88/glib-2.88.4.tar.xz
+    Texts: glib/
+    Contains: proxy-libintl-0.5 (LGPL-2.0-or-later, as libintl.8.dylib), libffi-3.5.2 (MIT), pcre2-10.46 (BSD-3-Clause)
+
+GStreamer 1.28.10, with its base, good, bad and ugly plug-ins
+    License: LGPL-2.1-or-later
+    Source: https://gstreamer.freedesktop.org/src
+    Texts: gstreamer/
+    Contains: readers of VP8 and VP9 headers by the WebM project (BSD-3-Clause)
+
+SDL 2.32.10, for game controllers
+    License: Zlib
+    Source: https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz
+    Texts: sdl2/
+    Contains: HIDAPI, used under its BSD-style license, and maths functions by Sun Microsystems
+
+The C and C++ runtime of llvm-mingw 20261202, inside the Windows modules
+    License: Apache-2.0 WITH LLVM-exception, and MinGW-w64's own
+    Source: https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-macos-universal.tar.xz
+    Texts: llvm-mingw/
+
+DepotDownloader b2b7e975adb8, a program of its own: tools/depotdownloader
+    License: GPL-2.0
+    Source: https://github.com/SteamRE/DepotDownloader
+    Texts: depotdownloader/
+    Changed by Meridian: Scripts/depotdownloader
+    Contains: the .NET runtime and its packages, listed in depotdownloader/NOTICES.txt
