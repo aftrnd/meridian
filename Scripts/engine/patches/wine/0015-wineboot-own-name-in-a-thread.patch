@@ -1,0 +1,58 @@
+wineboot: The Mac's own name may take as long as it likes.
+
+wineboot asks macOS for the domain of the Mac's own name (getaddrinfo) at every
+start of a bottle. On a network whose name server takes the question and never
+answers, that is 30 s in which nothing starts (Dec 26 2026). It asks in a thread
+now and waits one second at most; without an answer the name has no domain, as
+with any answer that has none.
+
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -825,25 +825,40 @@
+         RegCloseKey( key );
+ }
+ 
++/* Meridian: the lookup has a thread of its own, which is left behind when no answer comes */
++static struct { char name[256], canonical[256]; } own_name;
++
++static DWORD WINAPI look_up_own_name( void *arg )
++{
++    struct addrinfo hints = {0}, *res;
++
++    hints.ai_flags = AI_CANONNAME;
++    if (getaddrinfo( own_name.name, NULL, &hints, &res )) return 1;
++    if (res->ai_canonname && strcasecmp( res->ai_canonname, "localhost" ))
++        lstrcpynA( own_name.canonical, res->ai_canonname, sizeof(own_name.canonical) );
++    freeaddrinfo( res );
++    return 0;
++}
++
+ /* create the ComputerName registry keys */
+ static void create_computer_name_keys(void)
+ {
+-    struct addrinfo hints = {0}, *res;
+     char *dot, buffer[256], *name = buffer;
+     HKEY key, subkey;
++    HANDLE thread;
+ 
+     if (gethostname( buffer, sizeof(buffer) )) return;
+-    hints.ai_flags = AI_CANONNAME;
+-    if (getaddrinfo( buffer, NULL, &hints, &res ) != 0)
+-        res = NULL;
+-    else if (res->ai_canonname && strcasecmp( res->ai_canonname, "localhost" ) != 0)
+-        name = res->ai_canonname;
++    strcpy( own_name.name, buffer );
++    if ((thread = CreateThread( NULL, 0, look_up_own_name, NULL, 0, NULL )))
++    {
++        if (!WaitForSingleObject( thread, 1000 ) && own_name.canonical[0]) name = own_name.canonical;
++        CloseHandle( thread );
++    }
+     dot = strchr( name, '.' );
+     if (dot) *dot++ = 0;
+     else dot = name + strlen(name);
+     SetComputerNameExA( ComputerNamePhysicalDnsDomain, dot );
+     SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
+-    if (res) freeaddrinfo( res );
+ 
+     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\ComputerName", &key ))
+         return;

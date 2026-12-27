@@ -1,0 +1,196 @@
+winemac: A display is asked what it is, and may be gone.
+
+Retina mode (RetinaMode=y) counts two of a display's pixels to a point. It did
+so for any display, so on a 1080p one, a Mac mini's or a closed MacBook's,
+programs were told 3840x2160: a game at the desktop's size drew four times the
+pixels there are, and windows came out at half their size. Now the main
+display's own mode has to have the pixels, and it is asked again when the
+displays change, before anyone asks for their sizes.
+
+The mode a display had when Wine started was written down once, under a number
+that the next display can get too. A Retina display that was connected later had
+none, and games there ran at half its resolution until Meridian was opened
+again. The number now has the display's maker, model and serial beside it, and a
+display nobody has written down yet is, when it is first asked about.
+
+And a display can be gone between the list and the question for its mode.
+winemac went on without a mode, which is a fault in the middle of win32u's
+display lock: the lock stayed taken, and every program that opened a window
+afterwards waited for it forever.
+
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -181,10 +181,18 @@
+ }
+ 
+ 
++/* Meridian: which display it is belongs to the name, as another one can get the same number later */
++static void get_display_key_name(CGDirectDisplayID displayID, char *name, size_t size)
++{
++    snprintf(name, size, "Display 0x%08x 0x%08x 0x%08x 0x%08x", CGDisplayUnitNumber(displayID),
++             CGDisplayVendorNumber(displayID), CGDisplayModelNumber(displayID), CGDisplaySerialNumber(displayID));
++}
++
++
+ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID)
+ {
+     BOOL ret = FALSE;
+-    char display_key_name[19];
++    char display_key_name[64];
+     HKEY display_hkey;
+     CGDisplayModeRef display_mode;
+     UNICODE_STRING str = RTL_CONSTANT_STRING(pixelencodingW);
+@@ -193,8 +201,8 @@
+     size_t len;
+     WCHAR* buf = NULL;
+ 
+-    snprintf(display_key_name, sizeof(display_key_name), "Display 0x%08x", CGDisplayUnitNumber(displayID));
+-    /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
++    get_display_key_name(displayID, display_key_name, sizeof(display_key_name));
++    /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn ... */
+     if (!(display_hkey = reg_create_ascii_key(parent_hkey, display_key_name, REG_OPTION_VOLATILE, NULL)))
+         return FALSE;
+ 
+@@ -326,23 +334,29 @@
+ 
+ static struct display_mode_descriptor* create_original_display_mode_descriptor(CGDirectDisplayID displayID)
+ {
+-    static const char display_key_format[] =
+-        "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\Display 0x%08x";
+     struct display_mode_descriptor* ret = NULL;
+     struct display_mode_descriptor* desc;
+-    char display_key[sizeof(display_key_format) + 10];
++    char display_key[64];
+     WCHAR nameW[ARRAYSIZE(display_key)];
+     char buffer[4096];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+-    HKEY hkey;
++    HKEY parent_hkey, hkey;
+     DWORD refresh100;
+ 
+     init_original_display_mode();
+ 
+-    snprintf(display_key, sizeof(display_key), display_key_format, CGDisplayUnitNumber(displayID));
+-    /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
+-    if (!(hkey = reg_open_key(NULL, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR))))
++    if (!(parent_hkey = reg_create_ascii_key(NULL, "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode",
++                                             REG_OPTION_VOLATILE, NULL)))
+         return NULL;
++    get_display_key_name(displayID, display_key, sizeof(display_key));
++    /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn ... */
++    hkey = reg_open_key(parent_hkey, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR));
++    /* Meridian: a display that was connected after Wine was started is in the mode it came with */
++    if (!hkey && write_display_settings(parent_hkey, displayID))
++        hkey = reg_open_key(parent_hkey, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR));
++    NtClose(parent_hkey);
++    if (!hkey)
++        return NULL;
+ 
+     desc = malloc(sizeof(*desc));
+     desc->pixel_encoding = NULL;
+@@ -419,6 +433,22 @@
+ }
+ 
+ 
++/* Meridian: Retina mode counts two of its pixels to a point, so it is only for a main display whose own mode has
++ * them. On any other, programs were told twice the width and height that there are. */
++static BOOL retina_applies(void)
++{
++    struct display_mode_descriptor *desc;
++    BOOL ret;
++
++    if (!retina_enabled)
++        return FALSE;
++    desc = create_original_display_mode_descriptor(CGMainDisplayID());
++    ret = desc && desc->pixel_width > desc->width;
++    free_display_mode_descriptor(desc);
++    return ret;
++}
++
++
+ static int get_default_bpp(void)
+ {
+     static int cached;
+@@ -454,7 +484,7 @@
+     CFStringRef pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
+     CFNumberRef cf_io_flags, cf_width, cf_height, cf_refresh;
+ 
+-    if (retina_enabled && is_original)
++    if (is_original && retina_applies())
+     {
+         width *= 2;
+         height *= 2;
+@@ -706,7 +736,7 @@
+     {
+         struct display_mode_descriptor* desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
+         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
+-        BOOL new_value = display_mode_matches_descriptor(mode, desc);
++        BOOL new_value = display_mode_matches_descriptor(mode, desc) && desc->pixel_width > desc->width;
+ 
+         CGDisplayModeRelease(mode);
+         free_display_mode_descriptor(desc);
+@@ -745,7 +775,7 @@
+         if (!refresh_rate)
+             refresh_rate = 60;
+ 
+-        if (is_original && retina_enabled)
++        if (is_original && retina_applies())
+         {
+             width *= 2;
+             height *= 2;
+@@ -886,7 +916,7 @@
+ 
+         display_mode_to_devmode_fields(display_id, mode, devmodes + i);
+ 
+-        if (retina_enabled && display_mode_matches_descriptor(mode, desc))
++        if (display_mode_matches_descriptor(mode, desc) && retina_applies())
+         {
+             devmodes[i].dmPelsWidth *= 2;
+             devmodes[i].dmPelsHeight *= 2;
+@@ -929,8 +959,13 @@
+     devmode->dmPosition.y = CGRectGetMinY(monitor->rc_monitor);
+     devmode->dmFields |= DM_POSITION;
+ 
++    /* Meridian: it was disconnected since the displays were listed. Going on without a mode is a fault that leaves
++     * win32u's display lock held, and then every program waits for it forever. */
++    if (!display_mode)
++        return;
++
+     display_mode_to_devmode_fields(display_id, display_mode, devmode);
+-    if (retina_enabled)
++    if (retina_applies())
+     {
+         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+         if (display_mode_matches_descriptor(display_mode, desc))
+@@ -1078,8 +1113,10 @@
+      * kept the old mode: Fallout: New Vegas switched a 5K display to 1x
+      * 3840x2160, Wine still reported a 5120x2880 desktop with Retina on, and
+      * halved the game's 3840x2160 window into a quarter of the screen.
+-     * Recompute them from the mode now on screen. */
++     * Recompute them from the mode now on screen, Retina before anyone asks
++     * for the monitors: their sizes depend on it. */
+     macdrv_reset_device_metrics();
++    check_retina_status();
+ 
+     /* A system display change will get delivered to all GUI-attached threads,
+        so the desktop-window-owning thread will get it and all others should
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -476,6 +476,7 @@
+         return STATUS_UNSUCCESSFUL;
+     }
+ 
++    check_retina_status();  /* Meridian: before the first window, so that no size is doubled on a display without Retina */
+     init_user_driver();
+     return STATUS_SUCCESS;
+ }
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1221,6 +1221,7 @@
+                 for (displayID in originalDisplayModes)
+                 {
+                     CGDisplayModeRef mode = CGDisplayCopyDisplayMode([displayID unsignedIntValue]);
++                    if (!mode) continue;  /* Meridian: that display is gone */
+                     [latentDisplayModes setObject:(id)mode forKey:displayID];
+                     CGDisplayModeRelease(mode);
+                 }

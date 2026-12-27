@@ -361,8 +361,10 @@ git -C "$PUBLIC_CHECKOUT" push -q origin main "refs/tags/$TAG"
 # would create from the default branch. --latest=false: GitHub's "Latest"
 # badge (and /releases/latest) belongs to the app's DMG release, not the
 # engine the app downloads by itself.
-gh release create "$TAG" --repo "$ENGINE_REPO" --verify-tag --latest=false --title "Engine $TAG" \
-    "$ARCHIVE" "$SOURCE_ZIP" --notes "$(cat <<EOF
+# The text goes through a file: macOS's bash 3.2 ends a "$(cat <<EOF" at the
+# first unmatched ")" inside it, which left "EOF )" in two releases' text.
+RELEASE_TEXT="$(mktemp -t engine-release-text)"
+cat > "$RELEASE_TEXT" <<EOF
 $NOTES_TEXT
 
 ## What is in this engine
@@ -379,5 +381,7 @@ Meridian engine, built from source by Scripts/engine/.
 Not included: Apple D3DMetal, any closed-source component, the gbe_fork Steamworks emulator, Valve binaries.
 License texts are in licenses/ inside the archive. $(basename "$SOURCE_ZIP") holds the complete source of its LGPL and GPL parts; the build scripts and patches are at https://github.com/${ENGINE_REPO}/tree/$TAG/Scripts/engine.
 EOF
-)"
+gh release create "$TAG" --repo "$ENGINE_REPO" --verify-tag --latest=false --title "Engine $TAG" \
+    "$ARCHIVE" "$SOURCE_ZIP" --notes-file "$RELEASE_TEXT"
+rm -f "$RELEASE_TEXT"
 say "Published $TAG"
