@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-27T20:07:40.706Z",
+  "updated": "2026-12-27T20:08:21.700Z",
   "games": {
     "70": {
       "name": "Half-Life",
@@ -444,6 +444,57 @@
             "engine": "4.4.2",
             "at": "2026-12-13T23:38:22Z"
           }
+        }
+      }
+    },
+    "2231450": {
+      "name": "Pizza Tower",
+      "issue": 42,
+      "url": "https://github.com/aftrnd/meridian/issues/42",
+      "open": false,
+      "regression": false,
+      "runsWell": 1,
+      "runsWithIssues": 0,
+      "doesNotStart": 0,
+      "fixed": null,
+      "latest": {
+        "result": "runsWell",
+        "meridian": "0.28.2",
+        "engine": "5.0.1",
+        "at": "2026-12-27T20:08:09Z"
+      },
+      "tested": {
+        "result": "runsWell",
+        "meridian": "0.28.2",
+        "engine": "5.0.1",
+        "at": "2026-12-27T20:08:09Z"
+      },
+      "engines": {
+        "meridian": {
+          "runsWell": 1,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.28.2",
+            "engine": "5.0.1",
+            "at": "2026-12-27T20:08:09Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.28.2",
+            "engine": "5.0.1",
+            "at": "2026-12-27T20:08:09Z"
+          }
+        },
+        "legacy": {
+          "runsWell": 0,
+          "runsWithIssues": 0,
+          "doesNotStart": 0,
+          "fixed": null,
+          "latest": null,
+          "tested": null
         }
       }
     },
