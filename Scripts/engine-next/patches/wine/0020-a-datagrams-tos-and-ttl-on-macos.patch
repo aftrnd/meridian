@@ -1,0 +1,44 @@
+ntdll: A datagram's TOS, ECN bits and TTL reach Windows programs on macOS.
+
+With IP_RECVTOS or IP_RECVTTL set, macOS labels the message it adds to a
+received datagram IP_RECVTOS (27) or IP_RECVTTL (24), each with one byte of
+data, where Linux uses IP_TOS and IP_TTL (seen on macOS 27.2 with a
+datagram sent to itself, Dec 18 2026). Wine knew only Linux's labels, so
+the TOS, the ECN bits read from it and the TTL were all dropped ("Unhandled
+IPPROTO_IP message header type"), and Valve's networking logs "No control
+data returned even though we asked for TOS". macOS's labels now take the
+same paths, and its TTL is read as the one byte it is.
+
+Found by Alloy (github.com/FlakeIdea/alloy, patches/wine/0020); written
+here for Wine 12, which also reads the ECN bits from that message.
+
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -442,6 +442,9 @@
+ 
+ #if defined(IP_TOS)
+                     case IP_TOS:
++#if defined(__APPLE__) && defined(IP_RECVTOS)
++                    case IP_RECVTOS: /* macOS labels it with the option that asked for it */
++#endif
+                     {
+                         INT tos = *(unsigned char *)CMSG_DATA(cmsg_unix);
+                         if (ctrlrecv_options & SERVER_SOCKET_RECV_TOS)
+@@ -470,6 +473,17 @@
+                         break;
+                     }
+ #endif /* IP_TTL */
++
++#if defined(__APPLE__) && defined(IP_RECVTTL)
++                    case IP_RECVTTL: /* macOS's label, and its data is one byte */
++                    {
++                        INT ttl = *(unsigned char *)CMSG_DATA(cmsg_unix);
++                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
++                                                        &ttl, sizeof(INT) );
++                        if (!ptr) goto error;
++                        break;
++                    }
++#endif /* IP_RECVTTL */
+ 
+                     default:
+                         FIXME("Unhandled IPPROTO_IP message header type %d\n", cmsg_unix->cmsg_type);

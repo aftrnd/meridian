@@ -1,0 +1,301 @@
+kk: A draw takes only the part of its table that is in use.
+
+Everything a shader reaches starts in one table: draw parameters, vertex
+attributes, push constants, descriptor sets, dynamic buffers. The driver wrote a
+new copy of it for every draw, all 2.2 KB, because there is room for the most
+that Vulkan allows. Copying it was 34% of what DXVK's command thread did for a
+64-bit Direct3D 9 test (M5 Ultra, Dec 20 2026).
+
+The arrays are now in the order in which they run out, and the copy stops at the
+last one in use, each array only as far as it's filled. A vertex attribute's
+address, limit and stride are beside each other and come in one read.
+
+Attributes are filled in again when the vertex shader changes as well: the
+table holds them by the shader's numbers, so after a change of shader alone it
+had the old one's.
+
+The test went from 1,353 to 1,189 ns of CPU a draw, all threads together, and
+from 109 to 120 frames a second, where it's held.
+
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -779,6 +779,11 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
+    assert(dyn_buffer_start <= KK_MAX_DYNAMIC_BUFFERS);
+    assert(next_dyn_offset <= info->dynamicOffsetCount);
+ 
++   desc->sets_end =
++      MAX2(desc->sets_end, info->firstSet + info->descriptorSetCount);
++   if (next_dyn_offset)
++      desc->dynamic_buffers_end =
++         MAX2(desc->dynamic_buffers_end, dyn_buffer_start);
+    desc->root_dirty = true;
+ }
+ 
+@@ -868,6 +873,7 @@ kk_push_constants(UNUSED struct kk_cmd_buffer *cmd,
+                   const VkPushConstantsInfoKHR *info)
+ {
+    memcpy(desc->root.push + info->offset, info->pValues, info->size);
++   desc->push_end = MAX2(desc->push_end, info->offset + info->size);
+    desc->root_dirty = true;
+ }
+ 
+@@ -995,13 +1001,47 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
+ {
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+    struct kk_root_descriptor_table *root = &desc->root;
+-   struct kk_ptr root_ptr = kk_pool_alloc(cmd, sizeof(*root), 8u);
++   const bool draws = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
++   const bool viewports = draws && (root->draw.emulate_depth_clamp ||
++                                    root->draw.emulate_viewport_z);
++
++#define END_OF(array, count)                                                   \
++   (offsetof(struct kk_root_descriptor_table, array) +                         \
++    (count) * sizeof(root->array[0]))
++
++   /* The copy ends with the last array in use. */
++   uint32_t size_B = END_OF(push, desc->push_end);
++   if (draws)
++      size_B = END_OF(attribs, desc->attribs_end);
++   if (viewports)
++      size_B = END_OF(viewport_z_range, ARRAY_SIZE(root->viewport_z_range));
++   if (desc->dynamic_buffers_end)
++      size_B = END_OF(dynamic_buffers, desc->dynamic_buffers_end);
++
++   struct kk_ptr root_ptr = kk_pool_alloc(cmd, size_B, 64u);
+    if (unlikely(!root_ptr.gpu))
+       return 0u;
+ 
+    root->addr = root_ptr.gpu;
+ 
+-   memcpy(root_ptr.cpu, root, sizeof(*root));
++#define COPY(start, end)                                                       \
++   memcpy((uint8_t *)root_ptr.cpu + (start), (const uint8_t *)root + (start),  \
++          (end) - (start))
++
++   COPY(0u, END_OF(sets, desc->sets_end));
++   if (desc->push_end)
++      COPY(END_OF(push, 0u), END_OF(push, desc->push_end));
++   if (draws && desc->attribs_end)
++      COPY(END_OF(attribs, 0u), END_OF(attribs, desc->attribs_end));
++   if (viewports)
++      COPY(END_OF(viewport_z_range, 0u),
++           END_OF(viewport_z_range, ARRAY_SIZE(root->viewport_z_range)));
++   if (desc->dynamic_buffers_end)
++      COPY(END_OF(set_dynamic_buffer_start, 0u),
++           END_OF(dynamic_buffers, desc->dynamic_buffers_end));
++#undef COPY
++#undef END_OF
++
+    desc->root_dirty = false;
+ 
+    return root_ptr.gpu;
+@@ -1020,6 +1060,7 @@ kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
+ 
+       desc->root.sets[set_idx] = push_gpu.gpu;
+       desc->set_sizes[set_idx] = sizeof(push_set->data);
++      desc->sets_end = MAX2(desc->sets_end, set_idx + 1u);
+    }
+ 
+    desc->root_dirty = true;
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -27,20 +27,26 @@
+ 
+ struct kk_query_pool;
+ 
++/* Where a vertex shader finds an attribute: read with one 16 byte load. */
++struct kk_root_attribute {
++   uint64_t base;
++   uint32_t clamp;
++   uint32_t stride;
++};
++
++/* Every draw and dispatch that changes any of this gets a copy of its own in
++ * GPU memory. A draw uses a few hundred of these 2 KB, and copying all of them
++ * was a third of a Direct3D 9 game's recording. So what nearly every draw uses
++ * comes first, and kk_upload_descriptor_root copies each array as far as it is
++ * in use.
++ */
+ struct kk_root_descriptor_table {
+    uint64_t addr;
+ 
+    union {
+       struct {
+-         /* Vertex input state */
+-         uint32_t buffer_strides[KK_MAX_VBUFS];
+-         uint64_t attrib_base[KK_MAX_ATTRIBS];
+-         uint32_t attrib_clamps[KK_MAX_ATTRIBS];
+-
+          float blend_constant[4];
+          float clip_z_coeff;
+-
+-         float viewport_z_range[KK_MAX_VIEWPORTS * 2];
+          bool emulate_depth_clamp;
+          bool emulate_viewport_z;
+       } draw;
+@@ -49,23 +55,40 @@ struct kk_root_descriptor_table {
+       } cs;
+    };
+ 
++   /* Descriptor set base addresses */
++   uint64_t sets[KK_MAX_SETS];
++
+    /* Client push constants */
+    uint8_t push[KK_MAX_PUSH_SIZE];
+ 
+-   /* Descriptor set base addresses */
+-   uint64_t sets[KK_MAX_SETS];
++   /* Vertex input state, in the order the vertex shader counts its inputs */
++   struct kk_root_attribute attribs[KK_MAX_ATTRIBS];
+ 
+-   /* Dynamic buffer bindings */
+-   struct kk_buffer_address dynamic_buffers[KK_MAX_DYNAMIC_BUFFERS];
++   /* Only for emulate_depth_clamp and emulate_viewport_z */
++   float viewport_z_range[KK_MAX_VIEWPORTS * 2];
+ 
+    /* Start index in dynamic_buffers where each set starts */
+    uint8_t set_dynamic_buffer_start[KK_MAX_SETS];
++
++   /* Dynamic buffer bindings */
++   struct kk_buffer_address dynamic_buffers[KK_MAX_DYNAMIC_BUFFERS];
+ };
+ 
++static_assert(offsetof(struct kk_root_descriptor_table, attribs) % 16 == 0,
++              "a vertex shader reads an attribute as one vector");
++static_assert(offsetof(struct kk_root_descriptor_table, dynamic_buffers) %
++                    16 == 0, "shaders read a buffer address as one vector");
++
+ struct kk_descriptor_state {
+    bool root_dirty;
+    struct kk_root_descriptor_table root;
+ 
++   /* How far the arrays of root are in use */
++   uint32_t sets_end;
++   uint32_t push_end;
++   uint32_t attribs_end;
++   uint32_t dynamic_buffers_end;
++
+    uint32_t set_sizes[KK_MAX_SETS];
+    struct kk_descriptor_set *sets[KK_MAX_SETS];
+ 
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1409,13 +1409,6 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    mtl_render_encoder *enc = cs_get_render(cmd);
+ 
+-   if (IS_DIRTY(VI_BINDING_STRIDES)) {
+-      u_foreach_bit(ndx, dyn->vi->bindings_valid) {
+-         desc->root.draw.buffer_strides[ndx] = dyn->vi_binding_strides[ndx];
+-      }
+-      desc->root_dirty = true;
+-   }
+-
+    if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
+       if (dyn->rs.rasterizer_discard_enable) {
+          set_empty_scissor(enc);
+@@ -1509,13 +1502,13 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+             /* These are mutually exclusive. Clamp expects the actual minimum
+              * and maximum values, viewport transform supports inverted depth */
+             if (desc->root.draw.emulate_depth_clamp) {
+-               desc->root.draw.viewport_z_range[i * 2] =
++               desc->root.viewport_z_range[i * 2] =
+                   MIN2(vp->minDepth, vp->maxDepth);
+-               desc->root.draw.viewport_z_range[i * 2 + 1] =
++               desc->root.viewport_z_range[i * 2 + 1] =
+                   MAX2(vp->minDepth, vp->maxDepth);
+             } else {
+-               desc->root.draw.viewport_z_range[i * 2] = vp->minDepth;
+-               desc->root.draw.viewport_z_range[i * 2 + 1] = vp->maxDepth;
++               desc->root.viewport_z_range[i * 2] = vp->minDepth;
++               desc->root.viewport_z_range[i * 2 + 1] = vp->maxDepth;
+             }
+          }
+       }
+@@ -1548,8 +1541,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       desc->root_dirty = true;
+    }
+ 
++   /* The shader too: it decides which attribute has which slot. */
+    if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+-       IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB) {
++       IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB ||
++       IS_SHADER_DIRTY(VERTEX)) {
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+       unsigned slot = 0;
+       u_foreach_bit(i, vs->info.vs.attribs_read) {
+@@ -1557,15 +1552,17 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+             struct vk_vertex_attribute_state attr = dyn->vi->attributes[i];
+             struct kk_addr_range vb = gfx->vb.addr_range[attr.binding];
+ 
+-            desc->root.draw.attrib_clamps[slot] = kk_calculate_vbo_clamp(
++            struct kk_root_attribute *attrib = &desc->root.attribs[slot];
++
++            attrib->clamp = kk_calculate_vbo_clamp(
+                vb.addr, 0, vk_format_to_pipe_format(attr.format), vb.range,
+                dyn->vi_binding_strides[attr.binding], attr.offset,
+-               &desc->root.draw.attrib_base[slot]);
+-            desc->root.draw.buffer_strides[attr.binding] =
+-               dyn->vi_binding_strides[attr.binding];
++               &attrib->base);
++            attrib->stride = dyn->vi_binding_strides[attr.binding];
+          }
+          slot++;
+       }
++      desc->attribs_end = slot;
+       desc->root_dirty = true;
+    }
+ 
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -435,7 +435,7 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+    }
+ 
+    case nir_intrinsic_load_viewport_z_range_kk: {
+-      unsigned offset = kk_root_descriptor_offset(draw.viewport_z_range);
++      unsigned offset = kk_root_descriptor_offset(viewport_z_range);
+       assert((offset & 3) == 0 && "aligned");
+       b->cursor = nir_instr_remove(&intrin->instr);
+       nir_def *vp_offset =
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_vbo.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_vbo.c
+@@ -177,17 +177,18 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_VERTEX_ID);
+    }
+ 
+-   /* Load the pointer of the buffer from the argument buffer */
++   /* Load where the attribute is, its limit and its stride from the argument
++    * buffer (struct kk_root_attribute).
++    */
+    nir_def *argbuf = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 0);
+-   uint64_t attrib_base_offset =
+-      offsetof(struct kk_root_descriptor_table, draw.attrib_base[index]);
+-   nir_def *base = nir_load_global_constant(
+-      b, 1, 64, nir_iadd_imm(b, argbuf, attrib_base_offset));
+-
+-   uint64_t buffer_stride_offset = offsetof(
+-      struct kk_root_descriptor_table, draw.buffer_strides[attrib.binding]);
+-   nir_def *stride = nir_load_global_constant(
+-      b, 1, 32, nir_iadd_imm(b, argbuf, buffer_stride_offset));
++   nir_def *where = nir_load_global_constant(
++      b, 4, 32,
++      nir_iadd_imm(b, argbuf,
++                   offsetof(struct kk_root_descriptor_table, attribs[index])),
++      .align_mul = 16);
++   nir_def *base = nir_pack_64_2x32(b, nir_channels(b, where, 0x3));
++   nir_def *bounds = nir_channel(b, where, 2);
++   nir_def *stride = nir_channel(b, where, 3);
+    nir_def *stride_offset_el =
+       nir_imul(b, el, nir_udiv_imm(b, stride, interchange_align));
+ 
+@@ -197,10 +198,6 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       .format = interchange_format, .base = 0u);
+ 
+    if (ctx->requires_robustness2) {
+-      uint64_t attrib_clamp_offset =
+-         offsetof(struct kk_root_descriptor_table, draw.attrib_clamps[index]);
+-      nir_def *bounds = nir_load_global_constant(
+-         b, 1, 32, nir_iadd_imm(b, argbuf, attrib_clamp_offset));
+       nir_def *oob = nir_ult(b, bounds, el);
+ 
+       /* Produce zero for out-of-bounds access */

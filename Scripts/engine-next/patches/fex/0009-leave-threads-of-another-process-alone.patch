@@ -1,0 +1,37 @@
+Windows: Leave threads of another process alone.
+
+TerminateThread tells the emulator which thread is about to end, so that it
+can let go of that thread's state. It does so for any thread the caller may
+end, and the emulator read the state through the thread's TEB address. That
+address belongs to the other process, so it crashed the caller, or took apart
+whatever was at that address in it. Wine's own tests for processes do this and
+ended early there. test/faults.c has the case (Dec 16 2026).
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1332,6 +1332,11 @@
+     return Err;
+   }
+ 
++  if (reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId()) {
++    // A thread of another process: neither its TEB nor its state is in our memory.
++    return STATUS_SUCCESS;
++  }
++
+   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
+   bool Self = ThreadTID == GetCurrentThreadId();
+   if (!Self) {
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -808,6 +808,11 @@
+   }
+ 
+   LogMan::Msg::IFmt("Terminating {}", Info.ClientId.UniqueThread);
++  if (reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId()) {
++    // A thread of another process: neither its TEB nor its state is in our memory.
++    return;
++  }
++
+   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
+   bool Self = ThreadTID == GetCurrentThreadId();
+   if (!Self) {

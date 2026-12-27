@@ -1,0 +1,96 @@
+WOW64: No thread is stopped with the emulator's lock in its hands.
+
+A garbage collector suspends all other threads of a program, works, and lets
+them go again. Outside of translated code they were stopped on the spot, in
+32-bit programs also with the lock in their hands that guards what the emulator
+knows about memory. A thread has it from before it allocates, frees or protects
+memory until after, and while it takes in what another process changed. The
+collector needs the same lock for its own memory, and for code that isn't
+translated yet. So it waited for a thread that only the collector itself would
+let go, and the program stood still for good (test/suspend.c: in the first round
+of 2,000).
+
+ntdll can leave a thread running and only ring its doorbell, which is how 64-bit
+programs do it around the same calls. Now a thread that has the lock, or waits
+for it, says so first, and stops once it has given it back (Dec 20 2026).
+
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -153,7 +153,50 @@ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+ FEX::Windows::CrossProcessWorkList CrossProcessWork;
+ 
+-std::recursive_mutex ThreadCreationMutex;
++TLS GetTLS() {
++  return TLS {NtCurrentTeb()};
++}
++
++// Stops here if another thread asked for that while this one couldn't be stopped: ntdll only rang its doorbell then.
++void AnswerDoorbell(CHPE_V2_CPU_AREA_INFO* CpuArea) {
++  // ntdll rings it from a signal on this thread.
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  if (*CpuArea->SuspendDoorbell) {
++    CONTEXT ResumeContext;
++    RtlCaptureContext(&ResumeContext);
++    if (*CpuArea->SuspendDoorbell) {
++      NtContinue(&ResumeContext, FALSE);
++    }
++  }
++}
++
++// A program's threads stop each other at any time, a garbage collector all of them. Outside of translated code that happens on the
++// spot. A thread stopped with this lock in its hands would hold up every other one that needs it, the one that is to let it go on
++// among them. So a thread that has the lock, or waits for it, is stopped once it has given it back.
++class UninterruptedMutex {
++public:
++  void lock() {
++    if (auto* CpuArea = GetTLS().CpuArea()) {
++      ++CpuArea->InSyscallCallback;
++      std::atomic_signal_fence(std::memory_order_seq_cst);
++    }
++    Mutex.lock();
++  }
++
++  void unlock() {
++    Mutex.unlock();
++    auto* CpuArea = GetTLS().CpuArea();
++    // A new thread gets its area with the lock in its hands, so the area doesn't know about that one.
++    if (CpuArea && CpuArea->InSyscallCallback && --CpuArea->InSyscallCallback == 0 && !CpuArea->InSimulation) {
++      AnswerDoorbell(CpuArea);
++    }
++  }
++
++private:
++  std::recursive_mutex Mutex;
++};
++
++UninterruptedMutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing.
+ // Adding or removing a thread also needs the context's code invalidation mutex: code invalidation walks this map
+ // with that one held, and not always with `ThreadCreationMutex` (`InvalidateGuestCodeRange`, from the JIT).
+@@ -167,10 +210,6 @@ std::pair<NTSTATUS, TLS> GetThreadTLS(HANDLE Thread) {
+   return {Err, TLS {reinterpret_cast<_TEB*>(Info.TebBaseAddress)}};
+ }
+ 
+-TLS GetTLS() {
+-  return TLS {NtCurrentTeb()};
+-}
+-
+ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
+   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+ }
+@@ -522,13 +561,7 @@ void LoadStateAfterUnixCall(FEXCore::Core::InternalThreadState* Thread, uint32_t
+ void UnlockJITContext() {
+   CHPE_V2_CPU_AREA_INFO* CpuArea = GetTLS().CpuArea();
+   CpuArea->InSimulation = 0;
+-  if (*CpuArea->SuspendDoorbell) {
+-    CONTEXT ResumeContext;
+-    RtlCaptureContext(&ResumeContext);
+-    if (*CpuArea->SuspendDoorbell) {
+-      NtContinue(&ResumeContext, FALSE);
+-    }
+-  }
++  AnswerDoorbell(CpuArea);
+ }
+ 
+ bool HandleSuspendInterrupt(CONTEXT* Context) {

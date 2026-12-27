@@ -1,0 +1,65 @@
+Raise the exception for a jump to address zero.
+
+The tables that find translated code by its guest address (L1, and the stack
+of calls and returns) are zero where they are empty. So a program that calls
+through a pointer that was never set finds an "entry" for address zero, with
+host address zero, and FEX jumps there itself. The fault is then in no
+translated code, and what followed depended on chance: a 64-bit program got
+one exception and went astray after it, a 32-bit one hung. Calling nothing is
+a common way to crash, and the program froze instead.
+
+When the host has gone to zero while the guest was running, the guest did go
+to zero: go through the dispatcher, which translates address zero, finds that
+nothing may run there, and raises the exception with the registers intact.
+
+That block for address zero must not stay. InvalidateCache marked its L1 entry
+as empty by writing zero, which is its address again: use one there, which
+lands in another entry when it is looked up.
+
+test/faults.c calls address zero again and again, and checks that a program
+without a handler ends (Dec 16 2026).
+
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -293,7 +293,8 @@
+     // Do L1
+     auto& L1Entry = GetL1Entry(Address);
+     if (L1Entry.GuestCode == Address) {
+-      L1Entry.GuestCode = 0;
++      // Address zero is looked up in the first entry, and must not find this block there.
++      L1Entry.GuestCode = &L1Entry == reinterpret_cast<LookupCacheEntry*>(L1Pointer) ? 1 : 0;
+       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+       // This is a soft guarantee for cross thread invalidation, as atomics are not used
+       // and it hasn't been thoroughly tested
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -910,6 +910,13 @@
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
++    if (!NativeContext->Pc && IsEmulatorStackAddress(CPUArea, NativeContext->Sp)) {
++      // The guest went to address zero, and that matches any empty entry of the lookup tables. Let the dispatcher look it up.
++      Thread->CurrentFrame->State.rip = 0;
++      NativeContext->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddress;
++      return true;
++    }
++
+     if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, NativeContext->X17)) {
+       return true;
+     }
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -920,6 +920,13 @@
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
++    if (!Context->Pc && Thread && GetTLS().CpuArea()->InSimulation) {
++      // The guest went to address zero, and that matches any empty entry of the lookup tables. Let the dispatcher look it up.
++      Thread->CurrentFrame->State.rip = 0;
++      Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddress;
++      return true;
++    }
++
+     if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, Context->X25)) {
+       return true;
+     }

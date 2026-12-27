@@ -1,0 +1,425 @@
+dxmt: MetalFX upscales to the window's own size on its screen.
+
+With DXMT_METALFX_SPATIAL_SWAPCHAIN=1, DXMT upscaled every back buffer by a
+fixed factor (d3d11.metalSpatialUpscaleFactor, 2) and multiplied the layer's
+contentsScale by it. That fits a window whose Windows pixels are the screen's
+points. With Wine's Mac driver in Retina mode they are the screen's pixels: a
+game drawing 5120x2880 in full screen on a 5K screen was upscaled to
+10240x5760 (Apple's Metal HUD showed it, Dec 18 2026), and the compositor then
+scaled it back down.
+
+Now MetalFX aims at the layer's size on screen: its bounds in points times the
+backing scale of the window's screen, at most the factor times the back
+buffer, and does nothing when the back buffer already fills it. A game in full
+screen at 2560x1440 on a 5K screen, as Wine's emulated display modes allow, is
+upscaled to 5120x2880; one at 5120x2880 is shown as it is. The layer's
+contentsScale is the drawable's pixels a point of the layer. The size is read
+on every Present with the display settings DXMT already reads there, so a
+window that changes size or screen without ResizeBuffers is followed. Each
+choice is logged once with the time of day ("MetalFX: <time> 2560x1440
+upscaled to 5120x2880", or why it is not upscaling).
+
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1831,6 +1831,14 @@
+ struct WMTEDRValue {
+   float maximum_edr_color_component_value;
+   float maximum_potential_edr_color_component_value;
++};
++
++/* Where a layer is on screen: its size in points, and the pixels a point has
++   on its window's screen (0 when the window is on no screen). */
++struct WMTLayerGeometry {
++  double bounds_width;
++  double bounds_height;
++  double backing_scale;
+ };
+ 
+ WINEMETAL_API void MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value);
+@@ -1942,7 +1950,7 @@
+ 
+ WINEMETAL_API void WMTQueryDisplaySettingForLayer(
+     obj_handle_t layer, uint64_t *version, enum WMTColorSpace *colorspace, struct WMTHDRMetadata *metadata,
+-    struct WMTEDRValue *edr_value
++    struct WMTEDRValue *edr_value, struct WMTLayerGeometry *geometry
+ );
+ 
+ WINEMETAL_API void MTLCommandBuffer_encodeWaitForEvent(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value);
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -273,6 +273,7 @@
+   enum WMTColorSpace colorspace;
+   struct WMTMemoryPointer hdr_metadata;
+   struct WMTEDRValue edr_value;
++  struct WMTLayerGeometry geometry;
+ };
+ 
+ struct unixcall_mtlbuffer_updatecontents {
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -867,7 +867,7 @@
+ WINEMETAL_API void
+ WMTQueryDisplaySettingForLayer(
+     obj_handle_t layer, uint64_t *version, enum WMTColorSpace *colorspace, struct WMTHDRMetadata *metadata,
+-    struct WMTEDRValue *edr_value
++    struct WMTEDRValue *edr_value, struct WMTLayerGeometry *geometry
+ ) {
+   struct unixcall_query_display_setting_for_layer params;
+   params.layer = layer;
+@@ -876,6 +876,7 @@
+   *version = params.version;
+   *colorspace = params.colorspace;
+   *edr_value = params.edr_value;
++  *geometry = params.geometry;
+ }
+ 
+ WINEMETAL_API void
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2505,6 +2505,9 @@
+ 
+   @autoreleasepool {
+   params->version = 0;
++  params->geometry.bounds_width = layer.bounds.size.width;
++  params->geometry.bounds_height = layer.bounds.size.height;
++  params->geometry.backing_scale = 0;
+   if (![layer.delegate isKindOfClass:NSView.class])
+     return STATUS_SUCCESS;
+ 
+@@ -2517,6 +2520,7 @@
+ 
+   NSScreen *screen = view.window.screen;
+   CGDirectDisplayID id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
++  params->geometry.backing_scale = view.window.backingScaleFactor;
+ 
+   struct DisplaySetting *setting = &g_display_settings[id == CGMainDisplayID()];
+   *hdr_metadata_out = setting->hdr_metadata;
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -25,12 +25,13 @@
+ 
+ class Presenter : public RcObject {
+ public:
+-  Presenter(
+-      WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count
+-  );
++  Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, uint8_t sample_count);
+ 
++  // contents_scale: the drawable's pixels a point of the layer; 0 keeps the
++  // layer's own.
+   bool changeLayerProperties(
+-      WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
++      WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count,
++      double contents_scale = 0
+   );
+ 
+   bool changeLayerColorSpace(WMTColorSpace colorspace);
+@@ -65,6 +66,9 @@
+ 
+   PresentState synchronizeLayerProperties();
+ 
++  // Where the layer was on screen at the last synchronizeLayerProperties.
++  const WMTLayerGeometry &layerGeometry() const { return layer_geometry_; }
++
+   WMT::MetalDrawable encodeCommands(
+       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+@@ -78,6 +82,8 @@
+   WMT::MetalLayer layer_;
+   InternalCommandLibrary &lib_;
+   WMTLayerProps layer_props_;
++  double base_contents_scale_;
++  WMTLayerGeometry layer_geometry_{};
+   uint32_t sample_count_;
+   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
+   WMTHDRMetadata hdr_metadata_;
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -9,7 +9,7 @@
+ 
+ namespace dxmt {
+ 
+-Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count) :
++Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, uint8_t sample_count) :
+     device_(device),
+     layer_(layer),
+     lib_(lib),
+@@ -19,7 +19,7 @@
+   layer_props_.opaque = true;
+   layer_props_.display_sync_enabled = false;
+   layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+-  layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
++  base_contents_scale_ = layer_props_.contents_scale;
+ 
+   WMTTextureInfo texture_info;
+   texture_info.type = WMTTextureType2D;
+@@ -37,7 +37,8 @@
+ 
+ bool
+ Presenter::changeLayerProperties(
+-    WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
++    WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count,
++    double contents_scale
+ ) {
+   bool should_invalidated = colorspace_ != colorspace;
+   should_invalidated |= source_format_ != format;
+@@ -54,6 +55,7 @@
+     layer_props_.pixel_format = WMTPixelFormatBGR10A2Unorm;
+   layer_props_.drawable_height = height;
+   layer_props_.drawable_width = width;
++  layer_props_.contents_scale = contents_scale > 0 ? contents_scale : base_contents_scale_;
+   colorspace_ = colorspace;
+   if (should_invalidated)
+     pso_valid.clear(); // defer changes
+@@ -114,7 +116,8 @@
+   uint64_t display_setting_version = 0;
+ 
+   WMTQueryDisplaySettingForLayer(
+-      layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
++      layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_,
++      &layer_geometry_
+   );
+ 
+   if (display_setting_version != display_setting_version_) {
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -25,6 +25,8 @@
+ #include "dxmt_presenter.hpp"
+ #include <atomic>
+ #include <cfloat>
++#include <cmath>
++#include <cstdio>
+ #include <format>
+ 
+ /**
+@@ -34,6 +36,16 @@
+ constexpr size_t kSwapchainLatency = 1;
+ 
+ namespace dxmt {
++
++// The time of day on the swap chain's log lines (full screen, sizes, MetalFX),
++// so they can be read beside a game's own log. None of them is per frame.
++static std::string SwapChainLogTime() {
++  SYSTEMTIME time;
++  GetLocalTime(&time);
++  char text[16];
++  snprintf(text, sizeof(text), "%02u:%02u:%02u.%03u", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
++  return text;
++}
+ 
+ WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
+   switch (format) {
+@@ -145,7 +157,7 @@
+ 
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
+                                  pDevice->GetDXMTDevice().queue().cmd_library,
+-                                 scale_factor, desc_.SampleDesc.Count));
++                                 desc_.SampleDesc.Count));
+ 
+     frame_latency = kSwapchainLatency;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
+@@ -498,6 +510,11 @@
+       backbuffer_desc_.Height = desc_.Height;
+     }
+ 
++    if constexpr (EnableMetalFX) {
++      upscaled_backbuffer_ = nullptr;
++      metalfx_scaler = nullptr;
++      output_width_ = output_height_ = 0;
++    }
+     ApplyLayerProps();
+ 
+     backbuffer_desc_.Format = desc_.Format;
+@@ -511,30 +528,72 @@
+     backbuffer_->AddRefPrivate();
+     backbuffer_->Release();
+ 
+-    if constexpr (EnableMetalFX) {
+-      D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
+-      upscaled_desc_.Height *= scale_factor;
+-      upscaled_desc_.Width *= scale_factor;
+-      upscaled_backbuffer_ = nullptr;
+-      if (FAILED(dxmt::CreateDeviceTexture2D(
+-              device_, &upscaled_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
+-          )))
+-        return E_FAIL;
+-
+-      WMTFXSpatialScalerInfo info;
+-      info.input_height = desc_.Height;
+-      info.input_width = desc_.Width;
+-      info.output_height = desc_.Height * scale_factor;
+-      info.output_width = desc_.Width * scale_factor;
+-      info.color_format = backbuffer_->texture()->pixelFormat();
+-      info.output_format =upscaled_backbuffer_->texture()->pixelFormat();
+-      metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+-      D3D11_ASSERT(metalfx_scaler && "otherwise metalfx failed to initialize");
+-    }
++    if constexpr (EnableMetalFX)
++      RetargetUpscale(presenter->layerGeometry(), true);
+ 
+     return S_OK;
+   };
+ 
++  // MetalFX upscales the back buffer to the window's own size on its screen:
++  // its points times the pixels a point has there, at most
++  // d3d11.metalSpatialUpscaleFactor times, and not at all when the back
++  // buffer already fills the window. A game drawing 2560x1440 in full screen
++  // on a 5K screen is upscaled to 5120x2880; one drawing 5120x2880 is shown as
++  // it is, where a fixed factor made it 10240x5760. Checked on every Present,
++  // as a window can change size or screen without ResizeBuffers.
++  void RetargetUpscale(const WMTLayerGeometry &where, bool rebuild) {
++    if constexpr (EnableMetalFX) {
++      UINT width = desc_.Width, height = desc_.Height;
++      if (where.backing_scale > 0 && where.bounds_width > 0 && where.bounds_height > 0 && width && height) {
++        double scale = std::min(std::min(where.bounds_width * where.backing_scale / width,
++                                         where.bounds_height * where.backing_scale / height),
++                                (double)scale_factor);
++        if (scale > 1) {
++          width = (UINT)std::lround(width * scale);
++          height = (UINT)std::lround(height * scale);
++        }
++      }
++      if (!rebuild && width == output_width_ && height == output_height_)
++        return;
++
++      upscaled_backbuffer_ = nullptr;
++      metalfx_scaler = nullptr;
++      if (width != desc_.Width || height != desc_.Height) {
++        D3D11_TEXTURE2D_DESC1 upscaled_desc = backbuffer_desc_;
++        upscaled_desc.Width = width;
++        upscaled_desc.Height = height;
++        if (SUCCEEDED(dxmt::CreateDeviceTexture2D(
++                device_, &upscaled_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
++            ))) {
++          WMTFXSpatialScalerInfo info;
++          info.input_height = desc_.Height;
++          info.input_width = desc_.Width;
++          info.output_height = height;
++          info.output_width = width;
++          info.color_format = backbuffer_->texture()->pixelFormat();
++          info.output_format = upscaled_backbuffer_->texture()->pixelFormat();
++          metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
++          D3D11_ASSERT(metalfx_scaler && "otherwise metalfx failed to initialize");
++        } else {
++          upscaled_backbuffer_ = nullptr;
++          width = desc_.Width;
++          height = desc_.Height;
++        }
++      }
++      output_width_ = width;
++      output_height_ = height;
++      output_contents_scale_ = where.bounds_width > 0 ? width / where.bounds_width : 0;
++      ApplyLayerProps();
++      if (upscaled_backbuffer_ != nullptr)
++        Logger::info(str::format("MetalFX: ", SwapChainLogTime(), " ", desc_.Width, "x", desc_.Height, " upscaled to ",
++                                 width, "x", height));
++      else
++        Logger::info(str::format("MetalFX: ", SwapChainLogTime(), " not upscaling ", desc_.Width, "x", desc_.Height,
++                                 ": the window is ", where.bounds_width, "x", where.bounds_height, " points at ",
++                                 where.backing_scale, " pixels a point"));
++    }
++  }
++
+   DXMT_HOTPATCHABLE
+   HRESULT
+   STDMETHODCALLTYPE
+@@ -590,9 +649,17 @@
+                               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                               : colorspace_,
+                           LayerSupportEDR());
++    double width = desc_.Width, height = desc_.Height, contents_scale = 0;
++    if constexpr (EnableMetalFX) {
++      if (output_width_ && output_height_) {
++        width = output_width_;
++        height = output_height_;
++        contents_scale = output_contents_scale_;
++      }
++    }
+     if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+-            desc_.Height * scale_factor, desc_.SampleDesc.Count
++            ConvertSwapChainFormat(desc_.Format), target_color_space, width, height, desc_.SampleDesc.Count,
++            contents_scale
+         ))
+       device_context_->WaitUntilGPUIdle();
+   };
+@@ -788,27 +855,36 @@
+       auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
+       presenter->changeGammaRamp(output->GetGammaRamp());
+     }
++    auto state = presenter->synchronizeLayerProperties();
++    bool upscale = false;
+     if constexpr (EnableMetalFX) {
+-      chunk->emitcc([
+-        this, vsync_duration, backbuffer = backbuffer_->texture(),
+-        sync_state = SyncFrame(++presentation_count_),
+-        upscaled = upscaled_backbuffer_->texture(),
+-        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
+-      ](ArgumentEncodingContext &ctx) mutable {
+-        auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
+-        scaler_info.type = ScalerType::Spatial;
+-        scaler_info.input_width = backbuffer->width();
+-        scaler_info.input_height = backbuffer->height();
+-        scaler_info.output_width = upscaled->width();
+-        scaler_info.output_height = upscaled->height();
+-        ctx.upscale(backbuffer, upscaled, scaler);
+-        ctx.present(upscaled, presenter, vsync_duration, state.metadata);
+-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+-      });
+-    } else {
++      RetargetUpscale(presenter->layerGeometry(), false);
++      upscale = upscaled_backbuffer_ != nullptr;
++    }
++    if constexpr (EnableMetalFX) {
++      if (upscale) {
++        chunk->emitcc([
++          this, vsync_duration, backbuffer = backbuffer_->texture(),
++          sync_state = SyncFrame(++presentation_count_),
++          upscaled = upscaled_backbuffer_->texture(),
++          scaler = this->metalfx_scaler, state = std::move(state)
++        ](ArgumentEncodingContext &ctx) mutable {
++          auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
++          scaler_info.type = ScalerType::Spatial;
++          scaler_info.input_width = backbuffer->width();
++          scaler_info.input_height = backbuffer->height();
++          scaler_info.output_width = upscaled->width();
++          scaler_info.output_height = upscaled->height();
++          ctx.upscale(backbuffer, upscaled, scaler);
++          ctx.present(upscaled, presenter, vsync_duration, state.metadata);
++          ReleaseSemaphore(present_semaphore_, 1, nullptr);
++          this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
++        });
++      }
++    }
++    if (!upscale) {
+       chunk->emitcc([
+-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
++        this, vsync_duration, state = std::move(state),
+         sync_state = SyncFrame(++presentation_count_),
+         backbuffer = backbuffer_->texture()
+       ](ArgumentEncodingContext &ctx) mutable {
+@@ -1099,7 +1175,12 @@
+ 
+   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
++  // MetalFX: at most this many times the back buffer, and the size and the
++  // pixels a point of the picture it makes (0 before the first).
+   float scale_factor = 1.0;
++  UINT output_width_ = 0;
++  UINT output_height_ = 0;
++  double output_contents_scale_ = 0;
+ };
+ 
+ HRESULT
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -180,7 +180,7 @@
+       abort();
+     }
+ 
+-    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
++    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, desc_.SampleDesc.Count));
+ 
+     frame_latency = kSwapchainLatency;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);

@@ -1,0 +1,42 @@
+ntdll: A datagram that comes in while it is being asked for keeps its TOS.
+
+A receive asks the server which control messages the program wants
+(ctrlrecv_options) in the same call that queues it. If the datagram arrives
+right then, the server completes the receive by a signal, and that is let
+through as soon as the call is over: before the answer was written down. The
+datagram was read with no option set, so its TOS and its ECN bits were dropped,
+while the TTL, which has no option, came. Valve's networking asks for the TOS
+of every datagram it gets.
+
+The signals stay blocked until the answer is in its place.
+
+Test: datagram64.exe in run-hello.sh, 1000 datagrams, each sent by another
+thread as it is asked for. 8 to 18 of them came without before.
+
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1050,6 +1050,7 @@
+     BOOL nonblocking;
+     unsigned int i, status;
+     ULONG options;
++    sigset_t sigset;
+ 
+     for (i = 0; i < async->count; ++i)
+     {
+@@ -1060,6 +1061,8 @@
+         }
+     }
+ 
++    /* data that comes in now completes the async from a signal, which reads ctrlrecv_options */
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+     SERVER_START_REQ( recv_socket )
+     {
+         req->force_async = force_async;
+@@ -1072,6 +1075,7 @@
+         async->ctrlrecv_options = reply->ctrlrecv_options;
+     }
+     SERVER_END_REQ;
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+ 
+     /* the server currently will never succeed immediately */
+     assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));

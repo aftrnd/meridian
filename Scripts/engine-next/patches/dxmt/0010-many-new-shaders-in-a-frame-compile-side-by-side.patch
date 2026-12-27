@@ -1,0 +1,108 @@
+dxmt: A frame that brings many new shaders waits less than half as long.
+
+The first draw with a new shader stands still until Metal has compiled it, about
+30 ms for one of medium size. Several in one frame can be compiled side by side,
+and Metal does as many at once as the Mac has cores. DXMT's pool started with
+two threads and added one only when a draw came in while all of them were at
+work at that moment. A burst of draws outruns that: 16 new shaders in a frame
+took as long as four one after the other, 64 as long as twelve.
+
+Now a worker that takes a task and sees more waiting than threads are idle
+starts another one, up to three quarters of the cores. The rest stays free,
+because the workers come before every other thread: with a thread for each core
+the game's own thread lost up to 23 ms in such a frame. It no longer starts the
+workers itself.
+
+Milliseconds for a frame with new shaders (an M5 Ultra with 30 cores, 60 lines
+of math each, the middle of three runs in turns, Dec 19 2026; a 32-bit program
+the same):
+
+  new shaders          1     2     4     8    16    32    64
+  before              33    37    68    75   120   214   403
+  now                 32    38    44    50    56    99   156
+
+20 more threads take 4 MB of memory and, in a 32-bit program, 21 MB of its
+addresses. Nothing changes once a shader has been drawn: macOS keeps what it
+compiled, and a later start takes under a millisecond for each.
+
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -43,22 +43,28 @@
+   std::atomic_uint64_t running = 0;
+   uint64_t threads;
+   uint64_t max_threads;
++  uint64_t idle = 0; // threads waiting for a task
+ };
+ 
+ template <typename Task> task_scheduler<Task>::task_scheduler() {
+-  max_threads = dxmt::thread::hardware_concurrency() * 2;
+-  workers_.reserve(max_threads);
++  // a quarter of the cores stays free: the workers come before every other thread, the game's own included
++  max_threads = std::max(2u, dxmt::thread::hardware_concurrency() * 3 / 4);
++  workers_.resize(max_threads);
+   threads = 2;
+ 
+-  for (unsigned i = 0; i < threads; i++) {
+-    workers_.emplace_back([this]() { worker_func(); });
++  for (unsigned i = 0; i < 2; i++) {
++    workers_[i] = dxmt::thread([this]() { worker_func(); });
+   }
+ }
+ 
+ template <typename Task> task_scheduler<Task>::~task_scheduler() {
+-  destroyed.store(true);
++  {
++    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++    destroyed.store(true);
++  }
+   worker_cond_.notify_all();
+ 
++  // in order: a worker is only ever started by an earlier one
+   for (auto &worker : workers_) {
+     if (worker.joinable())
+       worker.join();
+@@ -75,13 +81,16 @@
+   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+   while (!destroyed.load()) {
+     Task task;
++    uint64_t another = 0;
+     {
+       std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+ 
+       if (task_queue_.empty() && task_continuation_queue_.empty()) {
++        idle++;
+         worker_cond_.wait(lock, [this]() {
+           return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
+         });
++        idle--;
+       }
+ 
+       if (!task_continuation_queue_.empty()) {
+@@ -93,7 +102,14 @@
+       } else {
+         break;
+       }
++
++      // No task should wait for another one: a frame can bring dozens of new pipelines, and the picture stands still
++      // until the last of them is compiled. The pool grows here, not in submit(), which the game's own thread calls.
++      if (task_queue_.size() + task_continuation_queue_.size() > idle && threads < max_threads && !destroyed.load())
++        another = threads++;
+     }
++    if (another)
++      workers_[another] = dxmt::thread([this]() { worker_func(); });
+     running.fetch_add(1, std::memory_order_relaxed);
+     while (true) {
+       Task continuation = task_trait.run_task(task);
+@@ -134,12 +150,6 @@
+ task_scheduler<Task>::submit(Task task) {
+   std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+   task_queue_.push(task);
+-
+-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+-    workers_.emplace_back([this]() { worker_func(); });
+-    threads++;
+-  }
+-
+   worker_cond_.notify_one();
+ }
+ 

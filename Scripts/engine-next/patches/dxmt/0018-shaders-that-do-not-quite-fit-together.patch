@@ -1,0 +1,561 @@
+dxmt: Shaders that do not quite fit together draw as they do on Windows.
+
+Direct3D 11 lets a program put shaders together whose edges don't match, and says
+what happens. Metal makes no pipeline of them ("Fragment input(s) `user(reg2_0)`
+mismatching vertex shader output type(s) or not written by vertex shader", "output
+of type int4 is not compatible with a MTLPixelFormatRGBA32Uint color attachment",
+"Vertex function has input attributes but no vertex descriptor was set"), and the
+game missed whatever it drew with them:
+
+- a pixel shader reads what the stage before it doesn't write: it reads 0;
+- one side has a float where the other has an integer: the bits are passed on, with
+  nothing to interpolate (an input evaluated at a sample or an offset is just read);
+- a pixel shader writes another type than its render target holds: the bits;
+- a vertex shader has inputs and no input layout is set, or the layout has nothing
+  for one of them: they are 0.
+
+Each shader now says, by register, which type starts at each component
+(InputTypes and OutputTypes in its reflection), so a pipeline knows before it is
+made whether its stages fit, and only the ones that don't get a pixel shader of
+their own. Every other shader keeps its name in the shader cache.
+
+Alloy's patches for DXMT (its 0015, 0016, 0017, 0020, 0021 and 0023, LGPL-2.1 or
+later) named the faults; this is one mechanism for all of them.
+Test: run-loose.sh inputs vertices outputs.
+
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -123,6 +123,14 @@
+   uint32_t NumOutputElement;
+   uint32_t ThreadsPerPatch;
+   uint32_t ArgumentTableQwords;
++  /**
++  What links the shader to the stages beside it: for each register, the type
++  (D3D10_REGISTER_COMPONENT_TYPE, two bits) of the element that starts at each
++  of its four components, 0 if none does. System values are left out, and so are
++  the inputs of hull, domain and geometry shaders and the outputs of hull shaders.
++   */
++  uint8_t InputTypes[32];
++  uint8_t OutputTypes[32];
+ };
+ 
+ #if defined(__LP64__) || defined(_WIN64)
+@@ -204,6 +212,7 @@
+   SM50_SHADER_PSO_TESSELLATOR = 7,
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
++  SM50_SHADER_PS_INPUT_LINKS = 10,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+ 
+@@ -255,6 +264,21 @@
+   uint32_t unorm_output_reg_mask;
+   /** MTLPixelFormat */
+   uint32_t pixel_formats[8];
++};
++
++/** What the stage before a pixel shader has for one of its inputs */
++enum SM50_PS_INPUT_LINK {
++  SM50_PS_INPUT_AS_DECLARED = 0,
++  SM50_PS_INPUT_NOT_WRITTEN = 1, // it reads as 0
++  SM50_PS_INPUT_WRITTEN_AS_INTEGER = 2,
++  SM50_PS_INPUT_WRITTEN_AS_FLOAT = 3,
++};
++
++struct SM50_SHADER_PS_INPUT_LINKS_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  /** SM50_PS_INPUT_LINK, laid out like InputTypes in MTL_SHADER_REFLECTION */
++  uint8_t links[32];
+ };
+ 
+ struct SM50_IA_INPUT_ELEMENT {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -347,6 +347,8 @@
+     pso_sample_mask = pso_data->sample_mask;
+     pso_pixel_formats = pso_data->pixel_formats;
+   }
++  SM50_SHADER_PS_INPUT_LINKS_DATA *input_links = nullptr;
++  args_get_data<SM50_SHADER_PS_INPUT_LINKS, SM50_SHADER_PS_INPUT_LINKS_DATA>(pArgs, &input_links);
+   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+   SM50_SHADER_FLAG shader_flags = {};
+   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+@@ -365,6 +367,8 @@
+ 
+   {
+     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
++    if (input_links)
++      sig_ctx.input_links = input_links->links;
+     sig_ctx.dual_source_blending = pso_dual_source_blending;
+     sig_ctx.disable_depth_output = pso_disable_depth_output;
+     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
+@@ -1270,6 +1274,8 @@
+     }
+     pRefl->NumOutputElement = sm50_shader->max_output_register;
+     pRefl->ArgumentTableQwords = binding_table.Size();
++    memcpy(pRefl->InputTypes, sm50_shader->input_types, sizeof(pRefl->InputTypes));
++    memcpy(pRefl->OutputTypes, sm50_shader->output_types, sizeof(pRefl->OutputTypes));
+   }
+ 
+   *ppShader = (sm50_shader_t)sm50_shader.release();
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -260,6 +260,8 @@
+   uint32_t pso_sample_mask;
+   // it is considered optional (as a hint)
+   air::MTLPixelFormat pixel_formats[8];
++  // optional, see SM50_SHADER_PS_INPUT_LINKS_DATA
++  const uint8_t *input_links;
+ 
+   SignatureContext(
+       Prologues &prologue, Epilogues &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
+@@ -274,7 +276,8 @@
+       skip_vertex_output(false),
+       pull_mode_reg_mask(0),
+       unorm_output_reg_mask(0),
+-      pso_sample_mask(0xffffffff) {
++      pso_sample_mask(0xffffffff),
++      input_links(nullptr) {
+     memset(pixel_formats, 0, sizeof(pixel_formats));
+   };
+ };
+@@ -323,6 +326,9 @@
+ 
+   uint32_t mask() const { return mask_; }
+ 
++  /** where its two bits are in its register's byte, see MTL_SHADER_REFLECTION */
++  uint32_t linkShift() const { return 2 * std::countr_zero(mask_ & 0xFu); }
++
+   uint32_t reg() const { return register_; }
+ 
+   bool isSystemValue() const {
+@@ -359,6 +365,9 @@
+   uint32_t max_output_register = 0;
+   uint32_t pso_valid_output_reg_mask = 0;
+   uint32_t max_patch_constant_output_register = 0;
++  /* see MTL_SHADER_REFLECTION */
++  uint8_t input_types[32] = {};
++  uint8_t output_types[32] = {};
+   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection_cbuffer;
+   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection;
+   uint32_t threadgroup_size[3] = {0};
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -48,6 +48,13 @@
+   }
+ }
+ 
++// Tells the pipelines what links the shader to the stage beside it.
++static void
++reflect_type(uint8_t (&types)[32], const Signature &sig) {
++  if (sig.reg() < std::size(types))
++    types[sig.reg()] |= uint32_t(sig.componentType()) << sig.linkShift();
++}
++
+ void handle_signature_vs(
+   CSignatureParser &inputParser, const CSignatureParser &outputParser,
+   D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
+@@ -125,6 +132,7 @@
+       });
+       max_input_register = std::max(reg + 1, max_input_register);
+       if (sig.mask() == 0) break;
++      reflect_type(sm50_shader->input_types, sig);
+       signature_handlers.push_back(
+         [=, type = sig.componentType(),
+          name = sig.consistentAttributeName()](SignatureContext &ctx) {
+@@ -146,9 +154,11 @@
+                 ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+                   return io.PullVertexInput(vbuf_table, reg, mask, element_info, slot_mask);
+                 });
+-                break;
++                return;
+               }
+             }
++            // the layout has nothing for it
++            ctx.prologue.Add([=](IOHelper &io) -> llvm::Error { return io.InitializeInputZero(reg, mask); });
+           } else {
+             auto assigned_index = ctx.func_signature.DefineInput(
+               InputVertexStageIn{.attribute = reg, .type = to_msl_type(type), .name = name}
+@@ -272,6 +282,7 @@
+       });
+       max_output_register = std::max(reg + 1, max_output_register);
+       if (sig.mask() == 0) break;
++      reflect_type(sm50_shader->output_types, sig);
+       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
+         .user = sig.consistentAttributeName(),
+         .type = to_msl_type(sig.componentType()),
+@@ -463,8 +474,25 @@
+     });
+     max_input_register = std::max(reg + 1, max_input_register);
+     if (sig.mask() == 0) break;
+-    signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
+-    (SignatureContext &ctx) {
++    reflect_type(sm50_shader->input_types, sig);
++    signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName(),
++                                  link_shift = sig.linkShift()](SignatureContext &ctx) {
++      auto link = ctx.input_links ? ctx.input_links[reg] >> link_shift & 3 : SM50_PS_INPUT_AS_DECLARED;
++      if (link == SM50_PS_INPUT_NOT_WRITTEN) {
++        ctx.prologue.Add([=](IOHelper &io) -> llvm::Error { return io.InitializeInputZero(reg, mask); });
++        return;
++      }
++      if (link != SM50_PS_INPUT_AS_DECLARED) {
++        // its bits as they are, there is nothing to interpolate
++        auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
++          .user = name,
++          .type = link == SM50_PS_INPUT_WRITTEN_AS_FLOAT ? msl_float4 : msl_uint4,
++          .interpolation = air::Interpolation::flat,
++          .pull_mode = false
++        });
++        ctx.prologue.Add([=](IOHelper &io) -> llvm::Error { return io.InitializeInput(assigned_index, reg, mask); });
++        return;
++      }
+       bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
+       auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
+         .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
+@@ -581,6 +609,7 @@
+       max_output_register = std::max(reg + 1, max_output_register);
+       pso_valid_output_reg_mask |= (1 << reg);
+       if (sig.mask() == 0) break;
++      reflect_type(sm50_shader->output_types, sig);
+       auto sig_type = sig.componentType();
+       signature_handlers.push_back([=](SignatureContext &ctx) {
+         auto type = component_type_from_pixel_format(ctx.pixel_formats[reg]);
+@@ -954,6 +983,7 @@
+       });
+       max_output_register = std::max(reg + 1, max_output_register);
+       if (sig.mask() == 0) break;
++      reflect_type(sm50_shader->output_types, sig);
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       auto const type = to_msl_type(sig.componentType());
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+@@ -1213,6 +1243,7 @@
+       });
+       max_output_register = std::max(reg + 1, max_output_register);
+       if (sig.mask() == 0) break;
++      reflect_type(sm50_shader->output_types, sig);
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       auto const type = to_msl_type(sig.componentType());
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2590,11 +2590,20 @@
+   return llvm::Optional<InterpolantHandle>({h, interpolant.perspective});
+ }
+ 
++// It has the same value everywhere: the stage before writes nothing for it, or writes an integer.
++template <typename Inst>
+ void
++Converter::StoreFlatInput(const Inst &eval) {
++  auto Input = SrcOperandInput{._ = {.swizzle = eval.read_swizzle, .read_type = OperandDataType::Float}, .regid = eval.regid};
++  auto Mask = GetMask(eval.dst);
++  StoreOperand(eval.dst, LoadOperand(Input, Mask));
++}
++
++void
+ Converter::operator()(const InstInterpolateCentroid &eval) {
+   auto Itp = LoadInterpolant(eval.regid);
+   if (!Itp)
+-    return;
++    return StoreFlatInput(eval);
+ 
+   auto Value = air.CreateInterpolateAtCentroid(Itp->Handle, Itp->Perspective);
+   StoreOperand(eval.dst, MaskSwizzle(Value, GetMask(eval.dst), eval.read_swizzle));
+@@ -2604,7 +2613,7 @@
+ Converter::operator()(const InstInterpolateSample &eval) {
+   auto Itp = LoadInterpolant(eval.regid);
+   if (!Itp)
+-    return;
++    return StoreFlatInput(eval);
+ 
+   auto Value =
+       air.CreateInterpolateAtSample(Itp->Handle, LoadOperand(eval.sample_index, kMaskComponentX), Itp->Perspective);
+@@ -2615,7 +2624,7 @@
+ Converter::operator()(const InstInterpolateOffset &eval) {
+   auto Itp = LoadInterpolant(eval.regid);
+   if (!Itp)
+-    return;
++    return StoreFlatInput(eval);
+ 
+   auto Offset = LoadOperand(eval.offset, kMaskVecXY);
+   // truncated = (offset.xy + 8) & 0b1111
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -183,6 +183,8 @@
+ 
+   llvm::Optional<InterpolantHandle> LoadInterpolant(uint32_t Index);
+ 
++  template <typename Inst> void StoreFlatInput(const Inst &eval);
++
+   /* Store Operands */
+ 
+   void
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -178,6 +178,13 @@
+ };
+ 
+ llvm::Error
++IOHelper::InitializeInputZero(uint32_t to_reg, uint32_t mask) {
++  return StoreAtVec4ArrayMasked(
++      io.input.ptr_int4, air.getInt(to_reg), llvm::ConstantAggregateZero::get(types._int4), mask
++  );
++}
++
++llvm::Error
+ IOHelper::InitializeInterpolatedInput(
+     uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at
+ ) {
+--- a/src/airconv/nt/dxbc_io_helper.hpp
++++ b/src/airconv/nt/dxbc_io_helper.hpp
+@@ -23,6 +23,8 @@
+       uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false
+   );
+ 
++  llvm::Error InitializeInputZero(uint32_t ToRegister, uint32_t Mask);
++
+   llvm::Error InitializeInterpolatedInput(
+       uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask,
+       air::Interpolation Interpolation, uint32_t AtSampleIndex
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -8,6 +8,42 @@
+ 
+ namespace dxmt {
+ 
++/**
++A pixel shader may read what nothing writes, which is 0 then, and a shader may
++write one type where the next stage reads, or the render target holds, another:
++the bits are passed on. Metal makes no pipeline of either.
++ */
++CompiledShader *
++GetPixelShader(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, ManagedShader StageBefore, uint32_t unorm_output_reg_mask) {
++  constexpr uint32_t Integer = D3D_REGISTER_COMPONENT_UINT32, Signed = D3D_REGISTER_COMPONENT_SINT32,
++                     Float = D3D_REGISTER_COMPONENT_FLOAT32;
++  auto &reflection = pDesc->PixelShader->reflection();
++  ShaderVariantPixel variant{
++      pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(), pDesc->DepthStencilFormat == WMTPixelFormatInvalid,
++      unorm_output_reg_mask
++  };
++  for (unsigned reg = 0; reg < variant.input_links.size(); reg++) {
++    for (unsigned shift = 0; shift < 8; shift += 2) {
++      auto read = reflection.InputTypes[reg] >> shift & 3;
++      auto written = StageBefore->reflection().OutputTypes[reg] >> shift & 3;
++      if (!read || (written && (read == Float) == (written == Float)))
++        continue;
++      variant.input_links[reg] |= (!written           ? SM50_PS_INPUT_NOT_WRITTEN
++                                   : written == Float ? SM50_PS_INPUT_WRITTEN_AS_FLOAT
++                                                      : SM50_PS_INPUT_WRITTEN_AS_INTEGER)
++                                  << shift;
++    }
++  }
++  for (unsigned i = 0; i < pDesc->NumColorAttachments && !variant.dual_source_blending; i++) {
++    auto format = pDesc->ColorAttachmentFormats[i];
++    auto written = reflection.OutputTypes[i] & 3;
++    auto held = !IsIntegerFormat(format) ? Float : MTLGetUnsignedIntegerFormat(format) == format ? Integer : Signed;
++    if (written && format != WMTPixelFormatInvalid && written != held)
++      variant.target_types |= held << 2 * i;
++  }
++  return pDesc->PixelShader->get_shader(variant);
++}
++
+ class MTLCompiledGraphicsPipelineImpl
+     : public MTLCompiledGraphicsPipeline {
+ public:
+@@ -35,10 +71,7 @@
+     }
+ 
+     if (pDesc->PixelShader) {
+-      PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+-          pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+-          depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++      PixelShader = GetPixelShader(pDesc, pDesc->VertexShader, unorm_output_reg_mask);
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -163,6 +163,13 @@
+   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+ };
+ 
++/**
++The pipeline's pixel shader, made for what the stage before it writes and what
++its render targets hold
++ */
++CompiledShader *
++GetPixelShader(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, ManagedShader StageBefore, uint32_t unorm_output_reg_mask);
++
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+ CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+ 
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -225,7 +225,18 @@
+ 
+   std::unordered_map<MTL_INPUT_LAYOUT_DESC, std::unique_ptr<CachedInputLayout>> input_layouts;
+   dxmt::mutex mutex_ia_;
++  CachedInputLayout empty_input_layout_{{}, 0};
+ 
++  // A vertex shader can have inputs where no input layout is set: they are 0, as
++  // the ones a layout has nothing for.
++  void CompleteInputLayout(MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
++    if (pDesc->InputLayout)
++      return;
++    for (auto types : pDesc->VertexShader->reflection().InputTypes)
++      if (types)
++        pDesc->InputLayout = &empty_input_layout_;
++  }
++
+   StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>
+       so_layouts;
+   dxmt::mutex mutex_so_;
+@@ -409,6 +420,7 @@
+ 
+   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                            MTLCompiledGraphicsPipeline **ppPipeline) override {
++    CompleteInputLayout(pDesc);
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+ 
+     if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
+@@ -428,6 +440,7 @@
+   void GetGeometryPipeline(
+       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+       MTLCompiledGeometryPipeline **ppPipeline) override {
++    CompleteInputLayout(pDesc);
+     std::lock_guard<dxmt::mutex> lock(mutex_gs_);
+ 
+     if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
+@@ -447,6 +460,7 @@
+   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
+                                    MTLCompiledTessellationMeshPipeline *
+                                        *ppPipeline) override {
++    CompleteInputLayout(pDesc);
+     std::lock_guard<dxmt::mutex> lock(mutex_ts_);
+ 
+     if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -51,10 +51,7 @@
+       ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology});
+    
+     if (pDesc->PixelShader) {
+-      PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+-          pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+-          depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++      PixelShader = GetPixelShader(pDesc, pDesc->GeometryShader, unorm_output_reg_mask);
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -79,10 +79,7 @@
+             pDesc->HullShader, pDesc->GSPassthrough,
+             max_potential_factor, !pDesc->RasterizationEnabled});
+     if (pDesc->PixelShader) {
+-      PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+-          pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+-          depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++      PixelShader = GetPixelShader(pDesc, pDesc->DomainShader, unorm_output_reg_mask);
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -172,18 +172,31 @@
+   h.update(variant.unorm_output_reg_mask);
+   h.update(variant.dual_source_blending);
+   h.update(variant.disable_depth_output);
++  if (variant.input_links != decltype(variant.input_links){})
++    h.update(variant.input_links);
++  if (variant.target_types)
++    h.update(variant.target_types);
+   auto variant_digest = h.final();
+   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
+ 
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
++    SM50_SHADER_PS_INPUT_LINKS_DATA links;
++    links.type = SM50_SHADER_PS_INPUT_LINKS;
++    links.next = common;
++    memcpy(links.links, variant.input_links.data(), sizeof(links.links));
+     data.type = SM50_SHADER_PSO_PIXEL_SHADER;
+-    data.next = common;
++    data.next = &links;
+     data.sample_mask = variant.sample_mask;
+     data.dual_source_blending = variant.dual_source_blending;
+     data.disable_depth_output = variant.disable_depth_output;
+     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
+-    memset(data.pixel_formats, 0, sizeof(data.pixel_formats));
++    // only the format's type matters
++    static constexpr WMTPixelFormat formats[] = {
++        WMTPixelFormatInvalid, WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint, WMTPixelFormatRGBA32Float
++    };
++    for (unsigned i = 0; i < std::size(data.pixel_formats); i++)
++      data.pixel_formats[i] = formats[variant.target_types >> 2 * i & 3];
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -7,6 +7,7 @@
+ #include "d3d11_input_layout.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include "log/log.hpp"
++#include <array>
+ #include <variant>
+ 
+ struct MTL_COMPILED_SHADER {
+@@ -104,12 +105,11 @@
+   bool dual_source_blending;
+   bool disable_depth_output;
+   uint32_t unorm_output_reg_mask;
+-  bool operator==(const this_type &rhs) const {
+-    return sample_mask == rhs.sample_mask &&
+-           dual_source_blending == rhs.dual_source_blending &&
+-           disable_depth_output == rhs.disable_depth_output &&
+-           unorm_output_reg_mask == rhs.unorm_output_reg_mask;
+-  }
++  /** what the stage before has for its inputs, see SM50_SHADER_PS_INPUT_LINKS_DATA */
++  std::array<uint8_t, 32> input_links = {};
++  /** render targets of another type than its outputs, two bits for each, see MTL_SHADER_REFLECTION */
++  uint16_t target_types = 0;
++  bool operator==(const this_type &rhs) const = default;
+ };
+ 
+ struct ShaderVariantTessellationVertexHull {
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1970,6 +1970,12 @@
+   uint32_t pixel_formats[8];
+ };
+ 
++struct SM50_SHADER_PS_INPUT_LINKS_DATA32 {
++  uint32_t next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint8_t links[32];
++};
++
+ struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
+   uint32_t next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+@@ -2050,6 +2056,16 @@
+       data->sample_mask = src->sample_mask;
+       data->dual_source_blending = src->dual_source_blending;
+       memcpy(data->pixel_formats, src->pixel_formats, sizeof(data->pixel_formats));
++      break;
++    }
++    case SM50_SHADER_PS_INPUT_LINKS: {
++      struct SM50_SHADER_PS_INPUT_LINKS_DATA32 *src = (void *)args32;
++      struct SM50_SHADER_PS_INPUT_LINKS_DATA *data = malloc(sizeof(struct SM50_SHADER_PS_INPUT_LINKS_DATA));
++      last_arg->next = data;
++      last_arg = (void *)data;
++      last_arg->next = NULL;
++      data->type = src->type;
++      memcpy(data->links, src->links, sizeof(data->links));
+       break;
+     }
+     case SM50_SHADER_IA_INPUT_LAYOUT: {

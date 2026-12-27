@@ -1,0 +1,180 @@
+ntdll: Report the ARM64 ID registers on macOS, and emulate reads of CTR_EL0.
+
+Two faults with one cause: macOS does not let user code read the ARM64 ID
+registers, and Wine had no other source for them there.
+
+1. Windows lets user code read CTR_EL0 (mrs xN, CTR_EL0). On macOS the
+   instruction raises SIGILL, in a native process too. FEX reads the
+   register when it starts, so no x86 program got past the emulator's first
+   lines (EXCEPTION_ILLEGAL_INSTRUCTION in xtajit64.dll's ProcessInit,
+   Dec 14 2026). The SIGILL handler already emulates mrs xN, CurrentEL; it
+   now emulates CTR_EL0 as well.
+
+2. get_core_id_regs_arm64() was a stub outside Linux, so a bottle's registry
+   had no "CP xxxx" values under CentralProcessor. An emulator reads the
+   CPU's features from them: with none, FEX offered x86 programs no AES,
+   SSE4.2, PCLMULQDQ or SHA, on a CPU that has what all of them need.
+
+The values come from the Hypervisor framework, which reports the host's
+feature registers for a virtual CPU's configuration with no virtual machine
+and no entitlement. It is loaded with dlopen, so nothing new is linked.
+MIDR_EL1 is not among them and stays unreported. If the framework can't
+answer, nothing is emulated or reported, as before.
+
+--- a/dlls/ntdll/unix/signal_arm64.c	2026-12-14 20:21:16
++++ b/dlls/ntdll/unix/signal_arm64.c	2026-12-14 20:21:16
+@@ -1281,6 +1281,11 @@
+ }
+ 
+ 
++#ifdef __APPLE__
++/* macOS doesn't let user code read CTR_EL0, Windows does: the read is emulated */
++static ULONG64 host_ctr_el0;
++#endif
++
+ /**********************************************************************
+  *		ill_handler
+  *
+@@ -1303,10 +1308,20 @@
+             ULONG reg = instr & 0x1f;
+             /* ignore writes to xzr */
+             if (reg != 31) REGn_sig(reg, sigcontext) = 0;
++            PC_sig(sigcontext) += 4;
++            leave_handler( data, sigcontext );
++            return;
++        }
++#ifdef __APPLE__
++        /* emulate mrs xN, CTR_EL0 */
++        if ((instr & ~0x1f) == 0xd53b0020 && host_ctr_el0) {
++            ULONG reg = instr & 0x1f;
++            if (reg != 31) REGn_sig(reg, sigcontext) = host_ctr_el0;
+             PC_sig(sigcontext) += 4;
+             leave_handler( data, sigcontext );
+             return;
+         }
++#endif
+     }
+ 
+     save_context( &context, sigcontext );
+@@ -1692,6 +1707,9 @@
+ 
+     alloc_syscall_frame( sizeof(struct syscall_frame) );
+     signal_alloc_thread( teb );
++#ifdef __APPLE__
++    get_host_id_reg( 0x5801 /* CTR_EL0 */, &host_ctr_el0 );
++#endif
+ 
+     sig_act.sa_mask = server_block_set;
+     sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+--- a/dlls/ntdll/unix/system.c	2026-12-14 20:21:16
++++ b/dlls/ntdll/unix/system.c	2026-12-14 20:21:16
+@@ -71,6 +71,10 @@
+ # include <mach/mach_init.h>
+ # include <mach/mach_host.h>
+ # include <mach/vm_map.h>
++# ifdef __aarch64__
++#  include <dlfcn.h>
++#  include <Hypervisor/Hypervisor.h>
++# endif
+ #endif
+ 
+ #if defined(HAVE_LIBHWLOC)
+@@ -2118,6 +2122,86 @@
+ 
+ #undef READ_ID_REG
+ #undef STR
++    return regidx;
++}
++
++#elif defined(__APPLE__)
++
++/* macOS doesn't let user code read the ID registers, and has no file that
++ * lists them. The Hypervisor framework reports the host's values for a
++ * virtual CPU's configuration: no virtual machine is made, and no entitlement
++ * is needed. Registers are named the way Windows does (CP xxxx). */
++static const struct
++{
++    WORD             reg;
++    hv_feature_reg_t feature;
++}
++host_id_regs[] =
++{
++    { 0x4020, HV_FEATURE_REG_ID_AA64PFR0_EL1 },
++    { 0x4021, HV_FEATURE_REG_ID_AA64PFR1_EL1 },
++    { 0x4024, HV_FEATURE_REG_ID_AA64ZFR0_EL1 },
++    { 0x4025, HV_FEATURE_REG_ID_AA64SMFR0_EL1 },
++    { 0x4028, HV_FEATURE_REG_ID_AA64DFR0_EL1 },
++    { 0x4029, HV_FEATURE_REG_ID_AA64DFR1_EL1 },
++    { 0x4030, HV_FEATURE_REG_ID_AA64ISAR0_EL1 },
++    { 0x4031, HV_FEATURE_REG_ID_AA64ISAR1_EL1 },
++    { 0x4032, HV_FEATURE_REG_ID_AA64ISAR2_EL1 },
++    { 0x4038, HV_FEATURE_REG_ID_AA64MMFR0_EL1 },
++    { 0x4039, HV_FEATURE_REG_ID_AA64MMFR1_EL1 },
++    { 0x403a, HV_FEATURE_REG_ID_AA64MMFR2_EL1 },
++    { 0x5801, HV_FEATURE_REG_CTR_EL0 },
++};
++
++/***********************************************************************
++ *           get_host_id_reg
++ *
++ * The first call is made while the process is still single-threaded.
++ */
++BOOL get_host_id_reg( WORD reg, ULONG64 *value )
++{
++    static hv_vcpu_config_t (*create_config)(void);
++    static hv_return_t (*get_feature_reg)( hv_vcpu_config_t config, hv_feature_reg_t reg, uint64_t *value );
++    static void *framework;
++    hv_vcpu_config_t config;
++    hv_return_t ret = HV_ERROR;
++    uint64_t val;
++    unsigned int i;
++
++    if (!framework)
++    {
++        if (!(framework = dlopen( "/System/Library/Frameworks/Hypervisor.framework/Hypervisor", RTLD_LAZY )))
++            return FALSE;
++        create_config = dlsym( framework, "hv_vcpu_config_create" );
++        get_feature_reg = dlsym( framework, "hv_vcpu_config_get_feature_reg" );
++    }
++    if (!create_config || !get_feature_reg) return FALSE;
++
++    for (i = 0; i < ARRAY_SIZE(host_id_regs); i++) if (host_id_regs[i].reg == reg) break;
++    if (i == ARRAY_SIZE(host_id_regs)) return FALSE;
++
++    if (!(config = create_config())) return FALSE;
++    ret = get_feature_reg( config, host_id_regs[i].feature, &val );
++    os_release( config );
++    if (ret != HV_SUCCESS) return FALSE;
++    *value = val;
++    return TRUE;
++}
++
++static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
++                                     WORD logical_thread_id )
++{
++    DWORD regidx = 0;
++    ULONG64 value;
++    unsigned int i;
++
++    /* The values are the same on every core. MIDR_EL1, which names the core
++     * and differs between them, is not among what the framework reports. */
++    for (i = 0; i < ARRAY_SIZE(host_id_regs); i++)
++    {
++        if (!get_host_id_reg( host_id_regs[i].reg, &value )) continue;
++        regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ host_id_regs[i].reg, value };
++    }
+     return regidx;
+ }
+ 
+--- a/dlls/ntdll/unix/unix_private.h	2026-12-14 20:21:16
++++ b/dlls/ntdll/unix/unix_private.h	2026-12-14 20:21:16
+@@ -397,6 +397,9 @@
+ extern void get_random( void *buf, ULONG len );
+ extern void init_files(void);
+ extern void init_cpu_info(void);
++#if defined(__APPLE__) && defined(__aarch64__)
++extern BOOL get_host_id_reg( WORD reg, ULONG64 *value );
++#endif
+ extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
+ extern void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information );

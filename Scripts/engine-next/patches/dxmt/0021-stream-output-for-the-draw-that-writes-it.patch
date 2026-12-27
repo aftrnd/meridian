@@ -1,0 +1,59 @@
+dxmt: Stream output is bound for the draw that writes it.
+
+A game sets the buffers for stream output and draws. DXMT marked them as bound at
+the first draw after that with any geometry shader, also one that writes no stream
+output and for which it bound nothing ("unimplemented stream output from geometry
+pipeline"). The next stream output draw then wrote into the buffers of an earlier
+one, or nowhere.
+
+Only an ordinary pipeline writes stream output (DXMT emulates it in the vertex
+shader), so only one takes the binding, and the others leave the mark where it is.
+A geometry shader DXMT can't make with its stream output is named in the log when
+the game creates it, as before.
+
+Alloy's 0025 for DXMT (LGPL-2.1 or later) found it. Test: run-loose.sh stream.
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5036,16 +5036,13 @@
+       return;
+     if (!state_.StreamOutput.Targets.any_dirty())
+       return;
++    // Only an ordinary pipeline writes to them. What another one draws in between
++    // leaves them to be bound for the next draw that does.
++    if (cmdbuf_state != CommandBufferState::RenderPipelineReady)
++      return;
+ 
+     auto offset = PreAllocateArgumentBuffer(16 /* size of two pointer */ * kStreamOutputSlots, 32);
+-
+-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
+-      EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Ordinary>(offset); });
+-    else if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
+-      EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Tessellation>(offset); });
+-    else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+-      EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Geometry>(offset); });
+-
++    EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Ordinary>(offset); });
+     state_.StreamOutput.Targets.clear_dirty();
+   }
+ 
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -153,17 +153,6 @@
+   currentRenderEncoder()->use_emulated_so = 1;
+ }
+ 
+-template <>
+-void
+-ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Tessellation>(uint64_t offset) {
+-  ERR("unimplemented stream output from tessellation pipeline");
+-}
+-template <>
+-void
+-ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Geometry>(uint64_t offset) {
+-  ERR("unimplemented stream output from geometry pipeline");
+-}
+-
+ template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Ordinary>(
+     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+     uint64_t argument_buffer_offset

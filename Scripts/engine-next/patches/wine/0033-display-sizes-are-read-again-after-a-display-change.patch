@@ -1,0 +1,41 @@
+winemac: Read the display's sizes again after the display has changed.
+
+A program that asks for another display mode while it is not the active
+program gets it later: winemac keeps the mode and macOS applies it when the
+program becomes active. The driver's remembered desktop rectangle and Retina
+state are thrown away in macdrv_ChangeDisplaySettings, before that late
+switch, and are filled again from the mode still on screen. So after the
+switch Wine goes on reporting the old desktop: Fallout: New Vegas switched a
+5K display to 3840x2160, Wine still said 5120x2880 with Retina on, and the
+game's full-screen window was halved into a quarter of the screen (Pattern
+54, October 2026).
+
+macdrv_displays_changed runs when the display really has changed, for a
+switch of the program's own and for one made in System Settings. It now
+throws the remembered values away too, so they are read from the mode that
+is on screen.
+
+The engine Meridian has shipped so far carries this change (seen working
+there on Oct 21 2026: New Vegas filled a 5K screen at 2560x1440), and the
+code around it is the same in this Wine. Not run here: it needs a real
+change of the display's mode.
+
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -1046,6 +1046,16 @@
+ {
+     HWND hwnd = NtUserGetDesktopWindow();
+ 
++    /* Meridian: the display really changed: a system change, or a mode this
++     * process asked for while inactive and macOS applied on activation
++     * (latentDisplayModes). macdrv_ChangeDisplaySettings reset the cached
++     * desktop rect and Retina state before that deferred switch, so they
++     * kept the old mode: Fallout: New Vegas switched a 5K display to 1x
++     * 3840x2160, Wine still reported a 5120x2880 desktop with Retina on, and
++     * halved the game's 3840x2160 window into a quarter of the screen.
++     * Recompute them from the mode now on screen. */
++    macdrv_reset_device_metrics();
++
+     /* A system display change will get delivered to all GUI-attached threads,
+        so the desktop-window-owning thread will get it and all others should
+        ignore it.  A synthesized display change event due to activation

@@ -1,0 +1,284 @@
+dxmt: NVIDIA's depth bounds test, which Unreal uses on NVIDIA's cards.
+
+With DXMT_ENABLE_NVEXT=1 a game finds an NVIDIA card, and DXMT's stand-in for
+NVIDIA's driver. Unreal Engine 5 then draws the sun's shadows, fog and ambient
+occlusion with NvAPI_D3D11_SetDepthBoundsTest (r.Shadow.CSMDepthBoundsTest,
+r.FogUseDepthBounds, r.AmbientOcclusion.DepthBoundsTest, all under
+r.AllowDepthBoundsTest): a pixel is drawn only where the depth already stored
+in its place is in a range, so that the parts of the screen that are too near
+or too far cost nothing. DXMT answered that it cannot (NVAPI_NOT_SUPPORTED),
+an answer for which Unreal's program has the message "PLEASE UPDATE YOUR VIDEO
+DRIVERS".
+
+Metal has the same test from macOS 26 on: setDepthTestMinBound:maxBound: on a
+render encoder, off by default and off for 0 to 1. The range is kept with the
+context's state and set at the first draw of each pass that has a depth
+target. Metal keeps one range for a whole encoder, and DXMT joins passes into
+one encoder where it can, so once a program has set a range, every pass with
+depth begins with the test off, DXMT's own passes too. Before macOS 26 the
+call is refused as before.
+
+Two choices differ from DXVK, which hands the range to Vulkan as it comes and
+whose ClearState leaves it alone. Here ClearState switches the test off: a test
+left on by mistake would cut pixels away, one switched off only costs time.
+And a range that ends before it begins is refused (NVAPI_INVALID_ARGUMENT) and
+the one before stays: Metal needs the lower bound first, and none of its ranges
+lets nothing through, as Vulkan's reversed one does.
+
+A 256x256 depth ramp from 0 to 1, then draws over all of it (Dec 20 2026), in
+an x86_64 and an ARM64 program alike:
+
+                                                            pixels wrong
+  0.25 to 0.75, 0 to 0.5 (set through the device), 0.9 to 1,
+  0 to 1 and switched off, set within a pass and between two     0
+  switched off again in the same pass                            0
+  the range kept into the next pass                              0
+  ClearState, then the same targets                              0
+  switched off, a pass without depth, then the same targets      0
+  switched off, then the next pass                               0
+  a reversed range: refused, the one before kept                 0
+
+Before every pass began with the test off, the two cases with the same
+targets had 32,768 of the 65,536 pixels wrong: DXMT had joined the two passes,
+and the second drew with the first one's range.
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -646,7 +646,8 @@
+       return S_OK;
+     }
+ 
+-    if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1)) {
++    if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1) ||
++        riid == __uuidof(IMTLD3D11ContextExt2)) {
+       *ppvObject = ref(&ext_);
+       return S_OK;
+     }
+@@ -4444,6 +4445,9 @@
+         DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
+         DirtyState::Viewport, DirtyState::Scissors
+     );
++    // a pass begins with no depth range (ArgumentEncodingContext::setDepthBounds)
++    if (state_.OutputMerger.DepthBoundsMin > 0.0f || state_.OutputMerger.DepthBoundsMax < 1.0f)
++      dirty_state.set(DirtyState::DepthBounds);
+ 
+     // should assume: render target is properly set
+     {
+@@ -4892,6 +4896,12 @@
+         cmd.stencil_ref = stencil_ref;
+       });
+     }
++    if (dirty_state.any(DirtyState::DepthBounds)) {
++      EmitST([min = state_.OutputMerger.DepthBoundsMin,
++            max = state_.OutputMerger.DepthBoundsMax](ArgumentEncodingContext& enc) {
++        enc.setDepthBounds(min, max);
++      });
++    }
+     if (dirty_state.any(DirtyState::RasterizerState)) {
+       IMTLD3D11RasterizerState *state =
+           state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+@@ -5156,6 +5166,7 @@
+     BlendFactorAndStencilRef,
+     Viewport,
+     Scissors,
++    DepthBounds,
+   };
+ 
+   Flags<DirtyState> dirty_state = 0;
+@@ -5192,7 +5203,7 @@
+ };
+ 
+ template <typename ContextInternalState>
+-class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
++class MTLD3D11ContextExt : public IMTLD3D11ContextExt2 {
+   class CachedTemporalScaler {
+   public:
+     WMTPixelFormat color_pixel_format;
+@@ -5412,6 +5423,14 @@
+     return E_INVALIDARG;
+   };
+ 
++  void STDMETHODCALLTYPE SetDepthBoundsTest(BOOL Enable, FLOAT MinDepth, FLOAT MaxDepth) final {
++    std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
++    auto &om = ctx_->state_.OutputMerger;
++    om.DepthBoundsMin = Enable ? std::clamp(MinDepth, 0.0f, 1.0f) : 0.0f;
++    om.DepthBoundsMax = Enable ? std::clamp(MaxDepth, 0.0f, 1.0f) : 1.0f;
++    ctx_->dirty_state.set(MTLD3D11DeviceContextImplBase<ContextInternalState>::DirtyState::DepthBounds);
++  }
++
+ private:
+ 
+   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -116,6 +116,9 @@
+ 
+   IMTLD3D11DepthStencilState* DepthStencilState;
+   UINT StencilRef;
++  // All there is: no test. Not a part of D3D11, see SetDepthBoundsTest.
++  FLOAT DepthBoundsMin = 0.0f;
++  FLOAT DepthBoundsMax = 1.0f;
+ 
+   IMTLD3D11BlendState* BlendState;
+   FLOAT BlendFactor[4];
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1209,7 +1209,8 @@
+       return S_OK;
+     }
+ 
+-    if (riid == __uuidof(ID3D11Debug) || riid == __uuidof(ID3D11InfoQueue) || riid == __uuidof(IMTLD3D11ContextExt))
++    if (riid == __uuidof(ID3D11Debug) || riid == __uuidof(ID3D11InfoQueue) || riid == __uuidof(IMTLD3D11ContextExt) ||
++        riid == __uuidof(IMTLD3D11ContextExt1) || riid == __uuidof(IMTLD3D11ContextExt2))
+       return E_NOINTERFACE;
+ 
+     if (riid == kRenderdocUUID || riid == kPixUUID || riid == kGpaUUID)
+--- a/src/d3d11/d3d11_interfaces.hpp
++++ b/src/d3d11/d3d11_interfaces.hpp
+@@ -39,6 +39,11 @@
+   ) = 0;
+ };
+ 
++DEFINE_COM_INTERFACE("107c78fa-fc97-4dce-8bd2-7019e48e9dd1", IMTLD3D11ContextExt2) : public IMTLD3D11ContextExt1 {
++  // A pixel is drawn only if the depth stored in its place is in [MinDepth, MaxDepth]. Needs macOS 26.
++  virtual void STDMETHODCALLTYPE SetDepthBoundsTest(BOOL Enable, FLOAT MinDepth, FLOAT MaxDepth) = 0;
++};
++
+ DEFINE_COM_INTERFACE("efc77ae6-2179-4c0a-b844-7661ca0dcde7", IMTLD3D11DeviceExt)
+     : public IUnknown {
+   virtual void STDMETHODCALLTYPE SetShaderExtensionSlot(UINT Slot) = 0;
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -650,6 +650,7 @@
+   encoder_info->allocated_argbuf_offset = offset;
+   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
+   encoder_current = encoder_info;
++  beginDepthBounds();
+ 
+   currentFrameStatistics().render_pass_count++;
+ 
+@@ -1739,6 +1740,7 @@
+     encoder->stencil.store_action = WMTStoreActionStore;
+   }
+   encoder->dsv_planar_flags = dsv_flag;
++  ctx.beginDepthBounds();
+   encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
+   encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
+   encoder->render_target_array_length = texture->arrayLength(viewId);
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -823,6 +823,28 @@
+     intrapass_barrier_control_bits_ = control_bits;
+   }
+ 
++  // NVIDIA's depth bounds test (NvAPI_D3D11_SetDepthBoundsTest), in a pass with
++  // depth. Metal keeps one range for a whole encoder, and passes are joined into
++  // one encoder, so once a range has been set every pass begins with none.
++  void
++  setDepthBounds(float min_bound, float max_bound) {
++    if (min_bound > 0.0f || max_bound < 1.0f)
++      depth_bounds_used_ = true;
++    if (!(currentRenderEncoder()->dsv_planar_flags & 1))
++      return;
++    auto &cmd = encodeRenderCommand<wmtcmd_render_setdepthbounds>();
++    cmd.type = WMTRenderCommandSetDepthBounds;
++    cmd.min_bound = min_bound;
++    cmd.max_bound = max_bound;
++  }
++
++  // Called when a pass's depth attachment is known.
++  void
++  beginDepthBounds() {
++    if (depth_bounds_used_)
++      setDepthBounds(0.0f, 1.0f);
++  }
++
+   ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
+   ~ArgumentEncodingContext();
+ 
+@@ -926,6 +948,9 @@
+ 
+   uint64_t intrapass_barrier_control_bits_ = 0;
+ 
++  // A depth range has been set: from then on every pass begins with none.
++  bool depth_bounds_used_ = false;
++
+   CommandQueue& queue_;
+ };
+ 
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -117,8 +117,8 @@
+   return NVAPI_OK;
+ }
+ 
+-Com<IMTLD3D11ContextExt> GetD3D11ContextExt(IUnknown *pDeviceOrContext) {
+-  Com<IMTLD3D11ContextExt> context_ext;
++Com<IMTLD3D11ContextExt2> GetD3D11ContextExt(IUnknown *pDeviceOrContext) {
++  Com<IMTLD3D11ContextExt2> context_ext;
+   if (FAILED(pDeviceOrContext->QueryInterface(IID_PPV_ARGS(&context_ext)))) {
+     Com<ID3D11Device> device;
+     if (FAILED(pDeviceOrContext->QueryInterface(IID_PPV_ARGS(&device)))) {
+@@ -156,7 +156,21 @@
+ NVAPI_INTERFACE NvAPI_D3D11_SetDepthBoundsTest(IUnknown *pDeviceOrContext,
+                                                NvU32 bEnable, float fMinDepth,
+                                                float fMaxDepth) {
+-  return NVAPI_NOT_SUPPORTED;
++  if (!pDeviceOrContext || (bEnable && !(fMinDepth <= fMaxDepth)))
++    return NVAPI_INVALID_ARGUMENT;
++  // Metal can do it from macOS 26 on, which calls itself 16 in a program built for an older one.
++  static const bool supported = [] {
++    uint64_t macos = 0;
++    WMTGetOSVersion(&macos, nullptr, nullptr);
++    return macos >= 16;
++  }();
++  if (!supported)
++    return NVAPI_NOT_SUPPORTED;
++  auto context = GetD3D11ContextExt(pDeviceOrContext);
++  if (!context)
++    return NVAPI_INVALID_ARGUMENT;
++  context->SetDepthBoundsTest(bEnable, fMinDepth, fMaxDepth);
++  return NVAPI_OK;
+ }
+ 
+ NVAPI_INTERFACE NvAPI_D3D11_IsNvShaderExtnOpCodeSupported(
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1019,6 +1019,12 @@
+       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+       break;
+     }
++    case WMTRenderCommandSetDepthBounds: {
++      struct wmtcmd_render_setdepthbounds *body = (struct wmtcmd_render_setdepthbounds *)next;
++      if (@available(macOS 26, *))
++        [encoder setDepthTestMinBound:body->min_bound maxBound:body->max_bound];
++      break;
++    }
+     case WMTRenderCommandSetBlendFactorAndStencilRef: {
+       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
+       [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1229,6 +1229,7 @@
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  WMTRenderCommandSetDepthBounds,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1486,6 +1487,14 @@
+   obj_handle_t depth_stencil_state;
+ };
+ 
++struct wmtcmd_render_setdepthbounds {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  float min_bound;
++  float max_bound;
++};
++
+ struct wmtcmd_render_setblendcolor {
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];

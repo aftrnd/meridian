@@ -1,0 +1,87 @@
+ntdll: A program ends when its server is gone.
+
+A program that waits never found out that its wineserver had ended. A thread
+notices when it next calls the server, and a waiting one calls nobody: its
+wait is in shared memory (patch 0011), or on a pipe whose other end the
+program itself holds too, which is Wine's own way and no better at this. So
+when the server was killed, every program that was idle stayed for good.
+
+macOS does kill it. When Meridian is force-quit, or dies, the system ends
+what it started, the server first, and leaves out programs that count as
+background ones with a window. One of Wine's own, explorer.exe, was left each
+time and was still there 15 hours later. Nothing can be done with such a
+program, and it holds the engine's folder, so the engine could not be updated.
+
+Now each program asks the kernel to say when the server's process ends, and
+ends too. The server's process is the one at the other end of the program's
+socket, which has just sent a message on it.
+
+run-servergone.sh: 15 programs, 64-bit and 32-bit, that wait, sleep, compute
+and hold a window. With the server killed, or told to end, all 15 were left
+after 5 seconds before, and none after a second now. A program killed by
+itself, or whose parent has ended, still leaves the others alone. Starting and
+ending a small program takes 23.5 ms, as before (60 each, Dec 22 2026).
+
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -65,6 +65,7 @@
+ #include <unistd.h>
+ #ifdef __APPLE__
+ #include <crt_externs.h>
++#include <dispatch/dispatch.h>
+ #include <spawn.h>
+ #ifndef _POSIX_SPAWN_DISABLE_ASLR
+ #define _POSIX_SPAWN_DISABLE_ASLR 0x0100
+@@ -1551,7 +1552,44 @@
+     send_mach_port( message_port, 2 );
+ }
+ 
++/* no thread of the process can do anything without its server */
++static void server_exited( void *context )
++{
++    abort_process( 0 );
++}
++
+ /***********************************************************************
++ *           watch_server
++ *
++ * End the process when its server is gone.
++ *
++ * A thread finds that out when it next calls the server. One that waits never
++ * does: neither the shared memory nor its wait pipe, whose other end the process
++ * holds too, says anything. The kernel does.
++ */
++static void watch_server(void)
++{
++    dispatch_source_t source;
++    socklen_t size = sizeof(server_pid);
++
++    /* the process that last used the other end, and the server has just sent us the request pipe */
++    if (getsockopt( fd_socket, SOL_LOCAL, LOCAL_PEERPID, &server_pid, &size ))
++    {
++        ERR( "cannot find the server's process: %s\n", strerror( errno ));
++        return;
++    }
++    source = dispatch_source_create( DISPATCH_SOURCE_TYPE_PROC, server_pid, DISPATCH_PROC_EXIT,
++                                     dispatch_get_global_queue( DISPATCH_QUEUE_PRIORITY_DEFAULT, 0 ));
++    if (!source)
++    {
++        ERR( "cannot watch the server's process %d\n", server_pid );
++        return;
++    }
++    dispatch_source_set_event_handler_f( source, server_exited );
++    dispatch_resume( source );  /* a server that is already gone is reported too */
++}
++
++/***********************************************************************
+  *           wine_server_send_mach_port
+  *
+  * Send a mach port to the server.
+@@ -1835,6 +1873,7 @@
+ 
+ #ifdef __APPLE__
+     init_wineserver_port();
++    watch_server();
+     if ((status = apple_spawn_main_thread()))
+         ERR("Failed to spawn main thread, status %x\n", status);
+ #endif

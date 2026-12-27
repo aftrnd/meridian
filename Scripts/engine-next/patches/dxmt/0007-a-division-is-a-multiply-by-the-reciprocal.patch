@@ -1,0 +1,212 @@
+dxmt: A division is x * (1 / y), as Direct3D allows.
+
+DXMT asked Metal for an exact division in every vertex shader, in all precise
+math, and for the w of every pixel that reads its own position. Direct3D never
+wanted that: "Divide operations may be implemented as x*(1.0f/y)" (Direct3D
+11.3 functional specification, 3.1.3), and precise only forbids changing the
+order of the math. On an Apple GPU an exact division is about 26 instructions
+for each number, and a reciprocal is one instruction of its own.
+
+Every fdiv now carries LLVM's arcp flag, with which Metal's compiler uses the
+reciprocal. Where a position depends on a division the flag was lost: DXMT
+marks the position invariant, and for a module that does not say how it was
+compiled Metal's compiler then makes all the math behind it exact. The stages
+before the rasterizer now say it, in the words Apple's own front end writes for
+-fpreserve-invariance, and Metal goes by the flags of each instruction. Pixel
+and compute shaders keep their modules as they were: there the same words cost
+about 2% more instructions.
+
+GPU instructions, counted by Metal for every shader a game left in DXMT's cache
+(an M5 Ultra, Dec 19 2026):
+
+                                     vertex    pixel   compute
+  Far Far West, 1,052 shaders        -18.7%   -15.0%     -2.1%
+  31 other games, 11,652 shaders     -15.1%   -18.5%     -4.0%
+
+Run alone, half of Far Far West's changed pixel shaders are over 16% faster,
+and its heaviest vertex shaders take 0.6 of the time. The answers stay within
+1.5 units in the last place, where Direct3D allows 2.5; before they were within
+0.5. Two shaders that compute one position in the same way still agree to the
+bit, which run-shaders.sh checks over 306,720 pixels.
+
+The shader cache gets a table of its own, so shaders translated before this are
+not used again.
+
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -194,6 +194,20 @@
+   }
+ }
+ 
++/**
++For the stages that make a position. It is marked invariant, and unless the module says how it was compiled, Metal's
++compiler keeps that promise by making every division behind it an exact one. This is what Apple's front end writes
++for a position that has to be exact: an instruction is changed no further than its own flags allow.
++*/
++void setup_pre_raster(llvm::Module &module) {
++  using namespace llvm;
++  auto &context = module.getContext();
++  auto options = module.getOrInsertNamedMetadata("air.compile_options");
++  for (auto option :
++       {"air.compile.denorms_disable", "air.compile.fast_math_disable", "air.compile.framebuffer_fetch_enable"})
++    options->addOperand(MDTuple::get(context, {MDString::get(context, option)}));
++}
++
+ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version) {
+   using namespace llvm;
+   auto &context = module.getContext();
+@@ -680,6 +694,7 @@
+   );
+ 
+   setup_metal_version(module, metal_version);
++  setup_pre_raster(module);
+ 
+   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
+   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -429,6 +429,8 @@
+ 
+ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+ 
++void setup_pre_raster(llvm::Module &module);
++
+ void setup_temp_register(
+   const ShaderInfo *shader_info, io_binding_map &resource_map,
+   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -184,6 +184,7 @@
+       builder, nulldbg
+   );
+   setup_metal_version(module, metal_version);
++  setup_pre_raster(module);
+ 
+   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
+       get_vertex_primitive_count_in_warp(pShaderInternal->gs_input_primitive, is_strip);
+@@ -621,6 +622,7 @@
+   );
+ 
+   setup_metal_version(module, metal_version);
++  setup_pre_raster(module);
+ 
+   auto index_check = llvm::BasicBlock::Create(context, "index_check", function);
+   auto active = llvm::BasicBlock::Create(context, "active", function);
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -372,6 +372,7 @@
+ 
+     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_vertex", function);
+     setup_metal_version(module, metal_version);
++    setup_pre_raster(module);
+ 
+     auto index_check = llvm::BasicBlock::Create(context, "index_check", function);
+     auto active = llvm::BasicBlock::Create(context, "active_vertex", function);
+@@ -972,6 +973,7 @@
+   );
+ 
+   setup_metal_version(module, metal_version);
++  setup_pre_raster(module);
+   setup_temp_register(shader_info, resource_map, types, module, builder);
+   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
+ 
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -1376,6 +1376,18 @@
+   return builder.CreateCall(Fn, {Operand});
+ }
+ 
++/**
++Direct3D lets every division be x * (1 / y), in precise shaders too (3.1.3 in the Direct3D 11.3 functional
++specification). An Apple GPU has an instruction for the reciprocal; an exact division takes about 26 for each number.
++*/
++Value *
++AIRBuilder::CreateFDiv(Value *X, Value *Y) {
++  auto Quotient = builder.CreateFDiv(X, Y);
++  if (auto Inst = dyn_cast<Instruction>(Quotient))
++    Inst->setHasAllowReciprocal(true);
++  return Quotient;
++}
++
+ Value *
+ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
+   if (!X->getType()->getScalarType()->isFloatingPointTy()) {
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -302,6 +302,8 @@
+ 
+   /* Math */
+ 
++  Value *CreateFDiv(Value *X, Value *Y);
++
+   Value *CreateFMA(Value *X, Value *Y, Value *Z);
+ 
+   Value *CreateDotProduct(Value *LHS, Value *RHS);
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -931,7 +931,7 @@
+     Value = air.CreateFPUnOp(AIRBuilder::exp2, Value);
+     break;
+   case FloatUnaryOp::Rcp:
+-    Value = ir.CreateFDiv(llvm::ConstantFP::get(Value->getType(), 1.0), Value);
++    Value = air.CreateFDiv(llvm::ConstantFP::get(Value->getType(), 1.0), Value);
+     break;
+   case FloatUnaryOp::Rsq:
+     Value = air.CreateFPUnOp(AIRBuilder::rsqrt, Value);
+@@ -979,7 +979,7 @@
+     break;
+   }
+   case FloatBinaryOp::Div:
+-    Result = ir.CreateFDiv(LHS, RHS);
++    Result = air.CreateFDiv(LHS, RHS);
+     break;
+   case FloatBinaryOp::Min: {
+     Result = air.CreateFPBinOp(AIRBuilder::fmin, LHS, RHS);
+@@ -2151,9 +2151,9 @@
+     X = air.CreateConvertToFloat(X);
+     Y = air.CreateConvertToFloat(Y);
+     Z = air.CreateConvertToFloat(Z);
+-    X = ir.CreateFDiv(air.getFloat(1.0f), X);
+-    Y = ir.CreateFDiv(air.getFloat(1.0f), Y);
+-    Z = ir.CreateFDiv(air.getFloat(1.0f), Z);
++    X = air.CreateFDiv(air.getFloat(1.0f), X);
++    Y = air.CreateFDiv(air.getFloat(1.0f), Y);
++    Z = air.CreateFDiv(air.getFloat(1.0f), Z);
+     MipCount = air.CreateConvertToFloat(MipCount);
+     break;
+   }
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -161,7 +161,7 @@
+     if (fix_w_component && isa<llvm::FixedVectorType>(arg->getType()) &&
+         cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
+       auto w_component = ir.CreateExtractElement(arg, 3);
+-      auto rcp_w = ir.CreateFDiv(air.getFloat(1.0f), w_component);
++      auto rcp_w = air.CreateFDiv(air.getFloat(1.0f), w_component);
+       arg = ir.CreateInsertElement(arg, rcp_w, 3);
+     }
+     return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), arg, mask);
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -457,6 +457,8 @@
+     auto *BinOp = llvm::BinaryOperator::Create((llvm::Instruction::BinaryOps)Inst->getOpcode(), *LHS, *RHS);
+     if (llvm::isa<llvm::FPMathOperator>(BinOp))
+       BinOp->copyFastMathFlags(Inst);
++    if (Inst->getOpcode() == llvm::Instruction::FDiv)
++      BinOp->setHasAllowReciprocal(true); // see AIRBuilder::CreateFDiv
+     ir.Insert(BinOp);
+     return BinOp;
+   }
+--- a/src/dxmt/dxmt_shader_cache.hpp
++++ b/src/dxmt/dxmt_shader_cache.hpp
+@@ -5,7 +5,9 @@
+ 
+ namespace dxmt {
+ 
+-constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION;
++/// Meridian's own changes to the translator count in the last two digits, so that its shaders never share a table with
++/// those of another build
++constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION * 100 + 1;
+ 
+ class ShaderCache {
+ public:

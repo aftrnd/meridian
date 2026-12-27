@@ -1,0 +1,27 @@
+win32u: Ask a Vulkan 1.0 instance by the name it has.
+
+In a 32-bit program Wine asks the Vulkan driver how memory can be placed below
+4 GB. Its own instance, made for the list of displays, is a Vulkan 1.0 one with
+VK_KHR_get_physical_device_properties2: it has that question only under the
+extension's name. One call used the other name. KosmicKrisp gives nothing for
+it, so Wine jumped to address 0 while it held the lock on the displays.
+
+Wine hides such a fault and returns to the program. The lock stayed held, and
+the next question about the display never came back, or ended the program when
+it came from the same thread ("Trying to recursively lock an os_once_t"). Of
+six of Wine's own 32-bit tests five hung, and full-screen programs ended at
+their start, 3 of 3; with this patch all six finish with the same results as in
+64-bit (Dec 21 2026).
+
+--- a/dlls/win32u/vulkan.c	2026-12-20 23:40:00
++++ b/dlls/win32u/vulkan.c	2026-12-21 02:32:08
+@@ -513,7 +513,8 @@
+             VkPhysicalDeviceMapMemoryPlacedPropertiesEXT map_placed_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
+             VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext = &map_placed_props};
+ 
+-            instance->p_vkGetPhysicalDeviceProperties2( host_physical_device, &props );
++            /* Meridian: a Vulkan 1.0 instance has only the extension's function, and win32u's own instance is one. */
++            instance->p_vkGetPhysicalDeviceProperties2KHR( host_physical_device, &props );
+             physical_device->map_placed_align = map_placed_props.minPlacedMemoryMapAlignment;
+             TRACE( "Using placed map with alignment %u\n", physical_device->map_placed_align );
+         }

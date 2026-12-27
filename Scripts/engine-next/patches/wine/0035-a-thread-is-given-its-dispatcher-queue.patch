@@ -1,0 +1,336 @@
+coremessaging: A thread is given its dispatcher queue.
+
+A game on Unity 6.3 or later asks Windows for the class
+Windows.System.DispatcherQueue while it starts, and for the queue of its
+thread (IDispatcherQueueStatics::GetForCurrentThread). Wine's coremessaging
+has the class Windows.System.DispatcherQueueController and not this one, so
+the game is told that no such class is registered (0x80040154) and ends
+right after it has set up Direct3D.
+
+This adds the class. Its GetForCurrentThread gives every thread the same
+queue, one for the whole process (Windows gives a thread that has no queue
+none). No thread serves that queue: work handed to it is taken (TryEnqueue
+says so) and never run, a timer cannot be made, and the two shutdown events
+take a handler and never fire. These are the answers of the module the
+engine Meridian has shipped so far puts in Wine's place (since Meridian
+0.9.8), and games on Unity 6.3 and later start with them there.
+
+Two more answers of that module are kept, so that a game that ran there
+meets nothing new here. No game is known to depend on either:
+  - DispatcherQueueController's CreateOnDedicatedThread makes a controller,
+    as CreateDispatcherQueueController here already does, where it said
+    E_NOTIMPL.
+  - GetDispatcherQueueForCurrentThread, a plain function the module
+    exports, gives the same queue, where it was a stub that ends the
+    program. Its one argument is that module's reading of it: no
+    description of the function by Microsoft was found.
+
+The class is in classes.idl, so a bottle that Wine sets up has it in its
+registry by itself. A bottle set up before this change gets it when Wine
+sets the bottle up again, which Wine does at the bottle's next start after
+any install of itself (an install gives wine.inf a new time).
+
+Checked with run-dispatcherqueue.sh, from a 64-bit, a 32-bit and an ARM64
+program, each in a bottle made from nothing and in one that was there
+before. Without this change: the class is not in the registry, asking for
+it gives 0x80040154, CreateOnDedicatedThread gives 0x80004001, and calling
+the plain function ends the program (0x80000100). With it: all thirteen
+answers are right in each of the three, and the bottle that was there
+before had been set up again by itself, in 6.6 seconds.
+
+--- a/dlls/coremessaging/classes.idl
++++ b/dlls/coremessaging/classes.idl
+@@ -24,5 +24,6 @@
+ import "windows.system.idl";
+ 
+ namespace Windows.System {
++    runtimeclass DispatcherQueue;
+     runtimeclass DispatcherQueueController;
+ }
+--- a/dlls/coremessaging/coremessaging.spec
++++ b/dlls/coremessaging/coremessaging.spec
+@@ -20,7 +20,7 @@
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stub DllGetClassObject
+-@ stub GetDispatcherQueueForCurrentThread
++@ stdcall GetDispatcherQueueForCurrentThread(ptr)
+ @ stub MsgBlobCreateShared
+ @ stub MsgBlobCreateStack
+ @ stub MsgBufferShare
+--- a/dlls/coremessaging/main.c
++++ b/dlls/coremessaging/main.c
+@@ -116,6 +116,227 @@
+     factory_ActivateInstance,
+ };
+ 
++/* The dispatcher queue: one for the whole process, never freed. No thread
++ * serves it, so work handed to it is taken and never run. A program that only
++ * needs its thread to have a queue goes on, as Unity's player does while it
++ * starts (6.3 and later ask for one and end without it). */
++static HRESULT WINAPI dispatcher_queue_QueryInterface( IDispatcherQueue *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDispatcherQueue ))
++    {
++        *out = iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI dispatcher_queue_AddRef( IDispatcherQueue *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return 2;
++}
++
++static ULONG WINAPI dispatcher_queue_Release( IDispatcherQueue *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return 1;
++}
++
++static HRESULT WINAPI dispatcher_queue_GetIids( IDispatcherQueue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p semi-stub!\n", iface, iid_count, iids );
++    *iid_count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_GetRuntimeClassName( IDispatcherQueue *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_System_DispatcherQueue;
++
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI dispatcher_queue_GetTrustLevel( IDispatcherQueue *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_CreateTimer( IDispatcherQueue *iface, IDispatcherQueueTimer **result )
++{
++    FIXME( "iface %p, result %p stub!\n", iface, result );
++    *result = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI dispatcher_queue_TryEnqueue( IDispatcherQueue *iface, IDispatcherQueueHandler *callback, boolean *result )
++{
++    FIXME( "iface %p, callback %p, result %p semi-stub!\n", iface, callback, result );
++    *result = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_TryEnqueueWithPriority( IDispatcherQueue *iface, DispatcherQueuePriority priority,
++                                                               IDispatcherQueueHandler *callback, boolean *result )
++{
++    FIXME( "iface %p, priority %d, callback %p, result %p semi-stub!\n", iface, priority, callback, result );
++    *result = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_add_ShutdownStarting( IDispatcherQueue *iface,
++        ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *handler, EventRegistrationToken *token )
++{
++    FIXME( "iface %p, handler %p, token %p semi-stub!\n", iface, handler, token );
++    token->value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_remove_ShutdownStarting( IDispatcherQueue *iface, EventRegistrationToken token )
++{
++    FIXME( "iface %p, token %#I64x semi-stub!\n", iface, token.value );
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_add_ShutdownCompleted( IDispatcherQueue *iface,
++        ITypedEventHandler_DispatcherQueue_IInspectable *handler, EventRegistrationToken *token )
++{
++    FIXME( "iface %p, handler %p, token %p semi-stub!\n", iface, handler, token );
++    token->value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_remove_ShutdownCompleted( IDispatcherQueue *iface, EventRegistrationToken token )
++{
++    FIXME( "iface %p, token %#I64x semi-stub!\n", iface, token.value );
++    return S_OK;
++}
++
++static const struct IDispatcherQueueVtbl dispatcher_queue_vtbl =
++{
++    dispatcher_queue_QueryInterface,
++    dispatcher_queue_AddRef,
++    dispatcher_queue_Release,
++    /* IInspectable methods */
++    dispatcher_queue_GetIids,
++    dispatcher_queue_GetRuntimeClassName,
++    dispatcher_queue_GetTrustLevel,
++    /* IDispatcherQueue methods */
++    dispatcher_queue_CreateTimer,
++    dispatcher_queue_TryEnqueue,
++    dispatcher_queue_TryEnqueueWithPriority,
++    dispatcher_queue_add_ShutdownStarting,
++    dispatcher_queue_remove_ShutdownStarting,
++    dispatcher_queue_add_ShutdownCompleted,
++    dispatcher_queue_remove_ShutdownCompleted,
++};
++
++static IDispatcherQueue dispatcher_queue = {&dispatcher_queue_vtbl};
++
++struct dispatcher_queue_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IDispatcherQueueStatics IDispatcherQueueStatics_iface;
++};
++
++static HRESULT WINAPI queue_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct dispatcher_queue_statics *impl = CONTAINING_RECORD( iface, struct dispatcher_queue_statics, IActivationFactory_iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IDispatcherQueueStatics ))
++    {
++        *out = &impl->IDispatcherQueueStatics_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI queue_factory_AddRef( IActivationFactory *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return 2;
++}
++
++static ULONG WINAPI queue_factory_Release( IActivationFactory *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return 1;
++}
++
++static const struct IActivationFactoryVtbl queue_factory_vtbl =
++{
++    queue_factory_QueryInterface,
++    queue_factory_AddRef,
++    queue_factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( dispatcher_queue_statics, IDispatcherQueueStatics, struct dispatcher_queue_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI dispatcher_queue_statics_GetForCurrentThread( IDispatcherQueueStatics *iface, IDispatcherQueue **result )
++{
++    FIXME( "iface %p, result %p semi-stub!\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = &dispatcher_queue;
++    IDispatcherQueue_AddRef( *result );
++    return S_OK;
++}
++
++static const struct IDispatcherQueueStaticsVtbl dispatcher_queue_statics_vtbl =
++{
++    dispatcher_queue_statics_QueryInterface,
++    dispatcher_queue_statics_AddRef,
++    dispatcher_queue_statics_Release,
++    /* IInspectable methods */
++    dispatcher_queue_statics_GetIids,
++    dispatcher_queue_statics_GetRuntimeClassName,
++    dispatcher_queue_statics_GetTrustLevel,
++    /* IDispatcherQueueStatics methods */
++    dispatcher_queue_statics_GetForCurrentThread,
++};
++
++static struct dispatcher_queue_statics dispatcher_queue_statics =
++{
++    {&queue_factory_vtbl},
++    {&dispatcher_queue_statics_vtbl},
++};
++
++static IActivationFactory *dispatcher_queue_factory = &dispatcher_queue_statics.IActivationFactory_iface;
++
+ struct dispatcher_queue_controller
+ {
+     IDispatcherQueueController IDispatcherQueueController_iface;
+@@ -225,8 +446,20 @@
+ 
+ static HRESULT WINAPI dispatcher_queue_controller_statics_CreateOnDedicatedThread( IDispatcherQueueControllerStatics *iface, IDispatcherQueueController **result )
+ {
+-    FIXME( "iface %p, result %p stub!\n", iface, result );
+-    return E_NOTIMPL;
++    struct dispatcher_queue_controller *impl;
++
++    FIXME( "iface %p, result %p semi-stub!\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
++
++    impl->IDispatcherQueueController_iface.lpVtbl = &dispatcher_queue_controller_vtbl;
++    impl->ref = 1;
++
++    *result = &impl->IDispatcherQueueController_iface;
++    TRACE( "created IDispatcherQueueController %p.\n", *result );
++    return S_OK;
+ }
+ 
+ static const struct IDispatcherQueueControllerStaticsVtbl dispatcher_queue_controller_statics_vtbl =
+@@ -261,6 +494,8 @@
+ 
+     if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueueController ))
+         IActivationFactory_QueryInterface( dispatcher_queue_controller_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueue ))
++        IActivationFactory_QueryInterface( dispatcher_queue_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+@@ -285,3 +520,13 @@
+     TRACE( "created IDispatcherQueueController %p.\n", *queue_controller );
+     return S_OK;
+ }
++
++HRESULT WINAPI GetDispatcherQueueForCurrentThread( IDispatcherQueue **queue )
++{
++    FIXME( "queue %p semi-stub!\n", queue );
++
++    if (!queue) return E_POINTER;
++    *queue = &dispatcher_queue;
++    IDispatcherQueue_AddRef( *queue );
++    return S_OK;
++}

@@ -1,0 +1,977 @@
+winemac.drv, win32u: Send the mouse's motion to a program that puts its cursor back.
+
+A program that looks around by the cursor, as most games before raw input did,
+hides it and puts it back in the middle every frame. It got the mouse's moves
+late, and not all of them:
+
+ - Each time the driver moved the pointer too, and dropped the moves that were
+   under way at that moment: 12 to 46% of the hand's way was lost, 83% of a
+   quick one in a window, and in up to two thirds of the frames all of it.
+
+ - macOS tells an app of the mouse's moves once a refresh of the display, or
+   when the app shows a frame. The place a program read was 10 ms old without
+   VSync, and anything up to 16 ms with it.
+
+Where the pointer is can also be read at any time, from any thread and at next
+to no cost, and it's never old. So from the first time that a program puts its
+hidden cursor somewhere, the driver leaves the pointer alone and sends the way
+it goes, as motion and not as places. The pointer is read when macOS says that
+the mouse moved, and when the program looks for the cursor or for messages (the
+driver's new PollCursorPos). The server adds the motion to wherever the program
+has put its cursor, so nothing is dropped.
+
+The pointer, which nobody sees, is only put elsewhere when it gets halfway to an
+edge of the window, or isn't over the window any more: beside it, or under
+another program's window that lies on top. A step of the mouse that meets the
+pointer on this way is worked out from the old place, and macOS tells that place
+until the next step, which starts from the new one. The two are told apart, and
+the step is counted once. What an edge has swallowed of a very fast move is known
+from macOS, which tells the whole way.
+
+This ends when the program shows its cursor, or leaves it alone for a second
+while the mouse moves, as in a menu with a cursor that it draws itself. The
+pointer then goes to where the program's cursor is, and places are sent again.
+Programs that don't put their cursor back work as before.
+
+With a mouse at 125 and at 1000 moves a second, in full screen and in a window,
+with VSync and without, from a slow hand to one that crosses the screen more
+than three times a second, the program gets the hand's way to the pixel; now and
+then one step of a whole run is missing. In full screen it's 0.25 to 1 ms old, no frame goes
+without, and the program's cursor calls take 12 to 30 microseconds a frame where
+they took 60 to 3,200 (Dec 21 2026).
+
+The rules that keep it even:
+
+ - One look at the mouse each time the message queue was found empty, and none
+   twice within 1 ms. With a look before every message, a program that takes
+   long over each move would never come to the end of them.
+
+ - No look while there is a low-level mouse hook, which gets each move first.
+   The move would come after the program has looked, in one frame of four.
+
+ - Another process that moves the cursor, as Steam's client does for a
+   controller that stands in for a mouse, doesn't move the pointer either. It
+   finds a mark on the window in front (__wine_mac_motion).
+
+WINE_MAC_SEND_MOUSE_PLACES=1 keeps the old way everywhere, to compare the two.
+
+--- a/include/wine/gdi_driver.h	2026-12-20 23:40:00
++++ b/include/wine/gdi_driver.h	2026-12-21 01:29:58
+@@ -225,7 +225,7 @@
+ };
+ 
+ /* increment this when you change the DC function table */
+-#define WINE_GDI_DRIVER_VERSION 111
++#define WINE_GDI_DRIVER_VERSION 112
+ 
+ #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
+ #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
+@@ -400,6 +400,7 @@
+     void    (*pSetCursor)(HWND,HCURSOR);
+     BOOL    (*pGetCursorPos)(LPPOINT);
+     BOOL    (*pSetCursorPos)(INT,INT);
++    void    (*pPollCursorPos)(UINT);
+     BOOL    (*pClipCursor)(const RECT*,BOOL);
+     /* notify icon functions */
+     LRESULT (*pNotifyIcon)(HWND,UINT,NOTIFYICONDATAW *);
+--- a/dlls/win32u/driver.c	2026-12-20 23:40:00
++++ b/dlls/win32u/driver.c	2026-12-21 01:29:58
+@@ -703,6 +703,10 @@
+ static BOOL nulldrv_SetCursorPos( INT x, INT y )
+ {
+     return TRUE;
++}
++
++static void nulldrv_PollCursorPos( UINT age )
++{
+ }
+ 
+ static BOOL nulldrv_ClipCursor( const RECT *clip, BOOL reset )
+@@ -1295,6 +1299,7 @@
+     loaderdrv_SetCursor,
+     loaderdrv_GetCursorPos,
+     loaderdrv_SetCursorPos,
++    nulldrv_PollCursorPos,
+     loaderdrv_ClipCursor,
+     /* systray functions */
+     loaderdrv_NotifyIcon,
+@@ -1400,6 +1405,7 @@
+     SET_USER_FUNC(SetCursor);
+     SET_USER_FUNC(GetCursorPos);
+     SET_USER_FUNC(SetCursorPos);
++    SET_USER_FUNC(PollCursorPos);
+     SET_USER_FUNC(ClipCursor);
+     SET_USER_FUNC(NotifyIcon);
+     SET_USER_FUNC(CleanupIcons);
+--- a/dlls/win32u/input.c	2026-12-20 23:40:00
++++ b/dlls/win32u/input.c	2026-12-21 04:52:18
+@@ -830,6 +830,16 @@
+     SERVER_END_REQ;
+     if (ret && (prev_x != new_x || prev_y != new_y)) user_driver->pSetCursorPos( new_x, new_y );
+     return ret;
++}
++
++/* Meridian: the program is about to look for the mouse's moves, so the driver sends those up to now, unless it did so
++ * less than age ms ago.
++ *
++ * Not while a low-level hook gets each move first: the move would come after the program has looked, and be seen a
++ * frame later. The driver's own events come early enough for that. */
++void poll_cursor_pos( UINT age )
++{
++    if (!is_hooked( WH_MOUSE_LL )) user_driver->pPollCursorPos( age );
+ }
+ 
+ /***********************************************************************
+@@ -845,6 +855,10 @@
+     RECT rect;
+ 
+     if (!pt) return FALSE;
++
++    /* A program that asks while it handles the mouse's moves mustn't find a new one each time, or it never comes to
++     * the end of them. */
++    poll_cursor_pos( get_user_thread_info()->emptying_queue ? 8 : 1 );
+ 
+     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
+     {
+--- a/dlls/win32u/message.c	2026-12-20 23:40:00
++++ b/dlls/win32u/message.c	2026-12-21 03:26:59
+@@ -3401,6 +3401,9 @@
+     if (get_user_thread_info()->last_driver_time != get_driver_check_time())
+     {
+         flush_window_surfaces( FALSE );
++        /* Meridian: one look at the mouse each time the queue was found empty. With a look before every message, a
++         * program that takes long over the mouse's moves would never come to the end of them. */
++        if (!get_user_thread_info()->emptying_queue) poll_cursor_pos( 1 );
+         process_driver_events( QS_ALLINPUT, 0, 0 );
+         get_user_thread_info()->last_driver_time = get_driver_check_time();
+     }
+@@ -3602,6 +3605,9 @@
+             void *ret_ptr;
+             ULONG ret_len;
+ 
++            /* the mouse's messages were looked for too */
++            if ((!first && !last) || (first <= WM_MOUSEFIRST && last >= WM_MOUSELAST))
++                get_user_thread_info()->emptying_queue = FALSE;
+             flush_window_surfaces( TRUE );
+ 
+             if (!KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len ) &&
+@@ -3616,6 +3622,7 @@
+         return FALSE;
+     }
+ 
++    get_user_thread_info()->emptying_queue = TRUE;
+     check_for_driver_events();
+ 
+     /* copy back our internal safe copy of message data to msg_out.
+@@ -3659,10 +3666,12 @@
+     filter.flags = PM_REMOVE | (mask << 16);
+     while (!(ret = peek_message( msg, &filter )))
+     {
++        get_user_thread_info()->emptying_queue = FALSE;
+         wait_objects( 1, &server_queue, INFINITE, mask & (QS_SENDMESSAGE | QS_SMRESULT), mask, 0 );
+     }
+     if (ret < 0) return -1;
+ 
++    get_user_thread_info()->emptying_queue = TRUE;
+     check_for_driver_events();
+ 
+     return msg->message != WM_QUIT;
+--- a/dlls/win32u/ntuser_private.h	2026-12-20 23:40:00
++++ b/dlls/win32u/ntuser_private.h	2026-12-21 03:28:55
+@@ -108,6 +108,7 @@
+     HANDLE                        server_queue;           /* Handle to server-side queue */
+     HANDLE                        idle_event;             /* Handle to the process idle event */
+     LONGLONG                      last_driver_time;       /* Get/PeekMessage driver event time */
++    BOOL                          emptying_queue;         /* messages were found since the queue was last found empty */
+     HWND                          top_window;             /* desktop window */
+     HWND                          msg_window;             /* HWND_MESSAGE parent window */
+     WORD                          msg_call_depth;         /* SendMessage recursion counter */
+--- a/dlls/win32u/win32u_private.h	2026-12-20 23:40:00
++++ b/dlls/win32u/win32u_private.h	2026-12-21 02:07:11
+@@ -92,6 +92,7 @@
+ extern void unregister_imm_window( HWND hwnd );
+ 
+ /* input.c */
++extern void poll_cursor_pos( UINT age );
+ extern BOOL grab_pointer;
+ extern BOOL grab_fullscreen;
+ extern BOOL is_mouse_in_pointer_enabled( HWND hwnd );
+--- a/dlls/winemac.drv/cocoa_app.h	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/cocoa_app.h	2026-12-21 04:52:18
+@@ -68,6 +68,7 @@
+     WineWindow* mouseCaptureWindow;
+     BOOL forceNextMouseMoveAbsolute;
+     double mouseMoveDeltaX, mouseMoveDeltaY;
++    CGPoint lastMouseMoveLocation;
+     NSUInteger unmatchedMouseDowns;
+ 
+     NSTimeInterval lastScrollTime;
+--- a/dlls/winemac.drv/cocoa_app.m	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/cocoa_app.m	2026-12-21 04:52:18
+@@ -979,6 +979,7 @@
+     {
+         if (clientWantsCursorHidden)
+         {
++            [self stopMotion:YES place:YES];
+             clientWantsCursorHidden = FALSE;
+             cursorIsCurrent = FALSE;
+             if (lastTargetWindow)
+@@ -1155,6 +1156,15 @@
+ 
+     - (BOOL) setCursorPosition:(CGPoint)pos
+     {
++        /* Meridian: a hidden cursor that the program puts somewhere is the server's from now on (see mouse.c). */
++        if (macdrv_motion_active() || [self startMotion])
++            return TRUE;
++
++        return [self placePointer:pos];
++    }
++
++    - (BOOL) placePointer:(CGPoint)pos
++    {
+         BOOL ret;
+ 
+         if ([windowsBeingDragged count])
+@@ -1166,32 +1176,89 @@
+             if (self.clippingCursor)
+                 [clipCursorHandler clipCursorLocation:&pos];
+ 
+-            // Annoyingly, CGWarpMouseCursorPosition() effectively disassociates
+-            // the mouse from the cursor position for 0.25 seconds.  This means
+-            // that mouse movement during that interval doesn't move the cursor
+-            // and events carry a constant location (the warped-to position)
+-            // even though they have delta values.  For apps which warp the
+-            // cursor frequently (like after every mouse move), this makes
+-            // cursor movement horribly laggy and jerky, as only a fraction of
+-            // mouse move events have any effect.
+-            //
+-            // On some versions of OS X, it's sufficient to forcibly reassociate
+-            // the mouse and cursor position.  On others, it's necessary to set
+-            // the local events suppression interval to 0 for the warp.  That's
+-            // deprecated, but I'm not aware of any other way.  For good
+-            // measure, we do both.
+-            CGSetLocalEventsSuppressionInterval(0);
+-            ret = (CGWarpMouseCursorPosition(pos) == kCGErrorSuccess);
+-            CGSetLocalEventsSuppressionInterval(0.25);
++            ret = macdrv_warp_pointer(pos);
+             if (ret)
+-            {
+                 lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
+-
+-                CGAssociateMouseAndMouseCursorPosition(true);
+-            }
+         }
+ 
+         return ret;
++    }
++
++    /* Meridian: whether a window can get the mouse's way as motion (see mouse.c): the program hides the cursor over it.
++       room is where the pointer can go. */
++    - (BOOL) takesMotion:(WineWindow*)window room:(CGRect*)room
++    {
++        static int sendsPlaces = -1;
++        NSRect content;
++
++        /* WINE_MAC_SEND_MOUSE_PLACES=1 keeps the old way, to compare the two */
++        if (sendsPlaces < 0)
++        {
++            const char* value = getenv("WINE_MAC_SEND_MOUSE_PLACES");
++            sendsPlaces = value && value[0] == '1';
++        }
++
++        if (sendsPlaces || !clientWantsCursorHidden || ![window isVisible] || [windowsBeingDragged count] || ![NSApp isActive])
++            return FALSE;
++
++        content = NSIntersectionRect([window contentRectForFrameRect:[window frame]], [[window screen] frame]);
++        [self flipRect:&content];
++        *room = NSRectToCGRect(content);
++
++        if (self.clippingCursor)
++        {
++            /* The event tap handler moves the pointer itself. */
++            if ([clipCursorHandler respondsToSelector:@selector(setCursorPosition:)])
++                return FALSE;
++            *room = CGRectIntersection(*room, [self effectiveCursorClipRect]);
++        }
++
++        return CGRectGetWidth(*room) >= 200 && CGRectGetHeight(*room) >= 200;
++    }
++
++    /* Meridian: the motion goes on from the last move, so nothing is lost between the two.  There has to be one since
++       the pointer was last placed. */
++    - (BOOL) startMotion
++    {
++        CGRect room;
++
++        if (forceNextMouseMoveAbsolute || lastSetCursorPositionTime ||
++            !lastTargetWindow || ![self takesMotion:lastTargetWindow room:&room])
++            return FALSE;
++
++        macdrv_start_motion(macdrv_get_window_hwnd(lastTargetWindow), lastMouseMoveLocation);
++        return TRUE;
++    }
++
++    /* Meridian: returns FALSE for a move that has to be sent as a place.  astray: the pointer isn't over the window. */
++    - (BOOL) sendMotion:(NSEvent*)anEvent toWindow:(WineWindow*)window astray:(BOOL)astray
++    {
++        CGPoint to = CGEventGetLocation([anEvent CGEvent]);
++        CGPoint from = CGPointMake(to.x - [anEvent deltaX], to.y - [anEvent deltaY]);
++        CGRect room;
++
++        if (!macdrv_motion_active())
++            return FALSE;
++        if (window == lastTargetWindow && [self takesMotion:window room:&room] &&
++            macdrv_mouse_moved(from, to, [anEvent timestamp] * NSEC_PER_SEC, room, astray))
++            return TRUE;
++
++        [self stopMotion:YES place:YES];
++        return FALSE;
++    }
++
++    /* Meridian: with send, the pointer's way up to now is still the program's; with place, the pointer goes to where
++       the program's cursor is. */
++    - (void) stopMotion:(BOOL)send place:(BOOL)place
++    {
++        CGPoint pos;
++
++        if (!macdrv_motion_active())
++            return;
++
++        if (macdrv_stop_motion(send) && place && [NSApp isActive] && macdrv_win32_cursor_position(&pos))
++            [self placePointer:cgpoint_mac_from_win(pos)];
++        forceNextMouseMoveAbsolute = TRUE;
+     }
+ 
+     - (void) updateWindowsForCursorClipping
+@@ -1216,6 +1283,8 @@
+         if (self.clippingCursor && CGRectEqualToRect(rect, clipCursorHandler.cursorClipRect))
+             return TRUE;
+ 
++        [self stopMotion:YES place:YES];
++
+         if (![clipCursorHandler startClippingCursor:rect])
+             return FALSE;
+ 
+@@ -1231,6 +1300,8 @@
+         if (!self.clippingCursor)
+             return TRUE;
+ 
++        [self stopMotion:YES place:YES];
++
+         if (![clipCursorHandler stopClippingCursor])
+             return FALSE;
+ 
+@@ -1283,6 +1354,12 @@
+ 
+     - (void) windowWillOrderOut:(WineWindow*)window
+     {
++        if (window == lastTargetWindow)
++        {
++            [self stopMotion:YES place:YES];
++            lastTargetWindow = nil;
++        }
++
+         if ([windowsBeingDragged containsObject:window])
+         {
+             [self window:window isBeingDragged:NO];
+@@ -1333,6 +1410,7 @@
+     {
+         WineWindow* targetWindow;
+         BOOL drag = [anEvent type] != NSEventTypeMouseMoved;
++        BOOL astray = NO;
+ 
+         if ([windowsBeingDragged count])
+             targetWindow = nil;
+@@ -1364,6 +1442,14 @@
+                 (self.clippingCursor || (clientWantsCursorHidden && [lastTargetWindow isFullscreen])) &&
+                 NSPointInRect(point, NSInsetRect([lastTargetWindow contentRectForFrameRect:[lastTargetWindow frame]], -1, -1)))
+                 targetWindow = lastTargetWindow;
++
++            /* Meridian: a program that keeps putting its hidden cursor back has the mouse, wherever the pointer gets:
++               beside its window, or under a window of another program that lies on top. */
++            if (targetWindow != lastTargetWindow && macdrv_motion_active())
++            {
++                targetWindow = lastTargetWindow;
++                astray = YES;
++            }
+         }
+ 
+         if ([targetWindow isKindOfClass:[WineWindow class]])
+@@ -1374,6 +1460,12 @@
+             BOOL absolute;
+             int x, y;
+ 
++            if ([self sendMotion:anEvent toWindow:targetWindow astray:astray] || astray)
++            {
++                [self updateCursor:FALSE];
++                return;
++            }
++
+             // If we recently warped the cursor (other than in our cursor-clipping
+             // event tap), discard mouse move events until we see an event which is
+             // later than that time.
+@@ -1476,9 +1568,13 @@
+             macdrv_send_mouse_input(macdrv_get_window_hwnd(targetWindow), flags, x, y, 0, time_ms, NULL);
+ 
+             lastTargetWindow = targetWindow;
++            lastMouseMoveLocation = CGEventGetLocation([anEvent CGEvent]);
+         }
+         else
++        {
++            [self stopMotion:YES place:YES];
+             lastTargetWindow = nil;
++        }
+ 
+         [self updateCursor:FALSE];
+     }
+@@ -1585,6 +1681,14 @@
+                 unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
+                 pt = cgpoint_win_from_mac(pt);
+ 
++                if (macdrv_motion_active())
++                {
++                    /* Meridian: it happens where the program's cursor is, not the pointer. */
++                    macdrv_send_motion(&time_ms);
++                    flags = 0;
++                    pt = CGPointZero;
++                }
++
+                 if (pressed)
+                 {
+                     switch (button)
+@@ -1685,6 +1789,7 @@
+             {
+                 double x, y;
+                 BOOL continuous = FALSE;
++                unsigned int flags = MOUSEEVENTF_ABSOLUTE;
+ 
+                 pt = cgpoint_win_from_mac(pt);
+ 
+@@ -1788,13 +1893,21 @@
+                     accumScrollY -= y_scroll;
+                 }
+ 
++                if (macdrv_motion_active())
++                {
++                    /* Meridian: it happens where the program's cursor is, not the pointer. */
++                    macdrv_send_motion(&time_ms);
++                    flags = 0;
++                    pt = CGPointZero;
++                }
++
+                 if (y_scroll)
+                     macdrv_send_mouse_input(macdrv_get_window_hwnd(window),
+-                                            MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE,
++                                            MOUSEEVENTF_WHEEL | flags,
+                                             floor(pt.x), floor(pt.y), y_scroll, time_ms, NULL);
+                 if (x_scroll)
+                     macdrv_send_mouse_input(macdrv_get_window_hwnd(window),
+-                                            MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE,
++                                            MOUSEEVENTF_HWHEEL | flags,
+                                             floor(pt.x), floor(pt.y), x_scroll, time_ms, NULL);
+ 
+                 // Since scroll wheel events deliver absolute cursor position, the
+@@ -1904,7 +2017,10 @@
+                 return;
+             [keyWindows removeObjectIdenticalTo:window];
+             if (window == lastTargetWindow)
++            {
++                [self stopMotion:YES place:YES];
+                 lastTargetWindow = nil;
++            }
+             if (window == self.mouseCaptureWindow)
+                 self.mouseCaptureWindow = nil;
+             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFullscreen])
+@@ -2204,6 +2320,7 @@
+         /* When the display configuration changes, the cursor position may jump.
+            Accumulated mouse movement deltas are invalidated.  Make sure the
+            next mouse move event starts over from an absolute baseline. */
++        [self stopMotion:NO place:YES];
+         forceNextMouseMoveAbsolute = TRUE;
+ 
+         userInfo = @{
+@@ -2286,6 +2403,7 @@
+ 
+         TRACE("\n");
+ 
++        [self stopMotion:NO place:NO];
+         NtUserClipCursor(NULL);
+ 
+         for (window in [NSApp windows])
+@@ -2371,6 +2489,7 @@
+     - (void)applicationWillResignActive:(NSNotification *)notification
+     {
+         TRACE("\n");
++        [self stopMotion:YES place:YES];
+         [self adjustWindowLevels:NO];
+     }
+ 
+@@ -2540,20 +2659,35 @@
+ }
+ 
+ /***********************************************************************
+- *              macdrv_get_cursor_position
++ *              macdrv_warp_pointer
+  *
+- * Obtains the current cursor position.  Returns zero on failure,
++ * Moves the pointer without generating events.  Returns zero on failure,
+  * non-zero on success.
+  */
+-int macdrv_get_cursor_position(CGPoint *pos)
++int macdrv_warp_pointer(CGPoint pos)
+ {
+-    OnMainThread(^{
+-        NSPoint location = [NSEvent mouseLocation];
+-        location = [[WineApplicationController sharedController] flippedMouseLocation:location];
+-        *pos = cgpoint_win_from_mac(NSPointToCGPoint(location));
+-    });
++    BOOL ret;
+ 
+-    return TRUE;
++    // Annoyingly, CGWarpMouseCursorPosition() effectively disassociates
++    // the mouse from the cursor position for 0.25 seconds.  This means
++    // that mouse movement during that interval doesn't move the cursor
++    // and events carry a constant location (the warped-to position)
++    // even though they have delta values.  For apps which warp the
++    // cursor frequently (like after every mouse move), this makes
++    // cursor movement horribly laggy and jerky, as only a fraction of
++    // mouse move events have any effect.
++    //
++    // On some versions of OS X, it's sufficient to forcibly reassociate
++    // the mouse and cursor position.  On others, it's necessary to set
++    // the local events suppression interval to 0 for the warp.  That's
++    // deprecated, but I'm not aware of any other way.  For good
++    // measure, we do both.
++    CGSetLocalEventsSuppressionInterval(0);
++    ret = (CGWarpMouseCursorPosition(pos) == kCGErrorSuccess);
++    CGSetLocalEventsSuppressionInterval(0.25);
++    if (ret) CGAssociateMouseAndMouseCursorPosition(true);
++
++    return ret;
+ }
+ 
+ /***********************************************************************
+--- a/dlls/winemac.drv/gdi.c	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/gdi.c	2026-12-21 01:20:37
+@@ -235,6 +235,7 @@
+     .pGetKeyboardLayoutList = macdrv_GetKeyboardLayoutList,
+     .pGetKeyNameText = macdrv_GetKeyNameText,
+     .pMapVirtualKeyEx = macdrv_MapVirtualKeyEx,
++    .pPollCursorPos = macdrv_PollCursorPos,
+     .pProcessEvents = macdrv_ProcessEvents,
+     .pRegisterHotKey = macdrv_RegisterHotKey,
+     .pSetCapture = macdrv_SetCapture,
+--- a/dlls/winemac.drv/macdrv.h	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/macdrv.h	2026-12-21 04:52:18
+@@ -206,6 +206,7 @@
+ extern void macdrv_SetCapture(HWND hwnd, UINT flags, HWND previous);
+ extern void macdrv_SetCursor(HWND hwnd, HCURSOR cursor);
+ extern BOOL macdrv_SetCursorPos(INT x, INT y);
++extern void macdrv_PollCursorPos(UINT age);
+ extern BOOL macdrv_RegisterHotKey(HWND hwnd, UINT mod_flags, UINT vkey);
+ extern void macdrv_UnregisterHotKey(HWND hwnd, UINT modifiers, UINT vkey);
+ extern SHORT macdrv_VkKeyScanEx(WCHAR wChar, HKL hkl);
+@@ -291,6 +292,12 @@
+ 
+ extern void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
+                                     DWORD mouse_data, unsigned long time, const struct raw_mouse *raw);
++extern bool macdrv_win32_cursor_position(CGPoint *pos);
++extern bool macdrv_motion_active(void);
++extern void macdrv_start_motion(HWND hwnd, CGPoint at);
++extern bool macdrv_stop_motion(bool send);
++extern bool macdrv_mouse_moved(CGPoint from, CGPoint to, uint64_t time, CGRect room, bool astray);
++extern void macdrv_send_motion(unsigned long *time);
+ extern void macdrv_release_capture(HWND hwnd, const macdrv_event *event);
+ 
+ extern void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data);
+--- a/dlls/winemac.drv/macdrv_cocoa.h	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/macdrv_cocoa.h	2026-12-21 04:52:18
+@@ -202,8 +202,8 @@
+ 
+ /* cursor */
+ extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
+-extern int macdrv_get_cursor_position(CGPoint *pos);
+ extern int macdrv_set_cursor_position(CGPoint pos);
++extern int macdrv_warp_pointer(CGPoint pos);
+ extern int macdrv_clip_cursor(CGRect rect);
+ 
+ 
+--- a/dlls/winemac.drv/mouse.c	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/mouse.c	2026-12-21 04:52:18
+@@ -143,7 +143,342 @@
+ }
+ 
+ 
++/* Meridian: the mouse's motion while a program looks around by the cursor (Dec 21 2026).
++ *
++ * Such a program hides the cursor and puts it back in the middle every frame. When the driver moved the pointer there
++ * each time, the moves under way at that moment were lost, 12 to 46% of the hand's way. And the moves were late: macOS
++ * tells an app of them once a refresh of the display, or when the app shows a frame, so without VSync the place that
++ * the program read was 10 ms old.
++ *
++ * So from the first time that the program puts its hidden cursor somewhere, the pointer, which nobody sees, goes a way
++ * of its own. The way is sent as motion, which comes on top of wherever the program has put its cursor; the server
++ * knows where that is. Where the pointer is can be read at any time, from any thread and at next to no cost, and is
++ * never old. It's read when macOS says that the mouse moves, and when the program looks for the cursor or for
++ * messages. The pointer is only put elsewhere when it gets halfway to an edge of the window, or isn't over it any more.
++ *
++ * It ends when the program shows its cursor, or leaves it alone while the mouse moves for a second, as in a menu with a
++ * cursor that the program draws. The pointer then goes to where the program's cursor is. */
++static struct
++{
++    pthread_mutex_t lock;
++    LONG active;
++    HWND hwnd;                /* the window that has the mouse */
++    CGPoint at;               /* the pointer's way is sent up to here */
++    double rest_x, rest_y;    /* less than a pixel of it, for the next time */
++    CGPoint told;             /* where macOS last said that the pointer is */
++    uint64_t moved;           /* and when that was, in ns */
++    CGPoint put;              /* where the pointer was last put, to keep it from the edges */
++    uint64_t put_at;          /* and when */
++    CGPoint past;             /* the place it had before */
++    BOOL unsettled;           /* macOS can still say that it's there */
++    uint64_t looked;          /* when the pointer was last read */
++    uint64_t alone;           /* since when the program has left its cursor alone while the mouse moves, or 0 */
++    DWORD time;               /* of the last motion sent, in ticks */
++} motion = { PTHREAD_MUTEX_INITIALIZER };
++
++/* on the window that gets motion, so that the drivers of other processes know */
++static const WCHAR motion_prop[] = {'_','_','w','i','n','e','_','m','a','c','_','m','o','t','i','o','n',0};
++
++static inline uint64_t uptime_ns(void)
++{
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++/* A thread that is ended while it holds the lock would keep it for good, and Cocoa's thread needs it. */
++static void lock_motion(sigset_t *sigset)
++{
++    sigset_t blocked;
++
++    sigemptyset(&blocked);
++    sigaddset(&blocked, SIGQUIT);
++    sigaddset(&blocked, SIGUSR1);
++    pthread_sigmask(SIG_BLOCK, &blocked, sigset);
++    pthread_mutex_lock(&motion.lock);
++}
++
++static void unlock_motion(const sigset_t *sigset)
++{
++    pthread_mutex_unlock(&motion.lock);
++    pthread_sigmask(SIG_SETMASK, sigset, NULL);
++}
++
++/* where the pointer is, in the Mac's points */
++static BOOL get_pointer_position(CGPoint *pos)
++{
++    CGEventRef event = CGEventCreate(NULL);
++
++    if (!event) return FALSE;
++    *pos = CGEventGetLocation(event);
++    CFRelease(event);
++    return TRUE;
++}
++
++static BOOL is_near(CGPoint a, CGPoint b)
++{
++    return fabs(a.x - b.x) <= 10 && fabs(a.y - b.y) <= 10;
++}
++
++/* whether a place is from before the pointer was put elsewhere */
++static BOOL is_past(CGPoint pos)
++{
++    return hypot(pos.x - motion.past.x, pos.y - motion.past.y) < hypot(pos.x - motion.put.x, pos.y - motion.put.y);
++}
++
++/* motion.lock is held, so that the parts of the way arrive in their order. Returns FALSE if the pointer was used
++ * elsewhere since the last time. */
++static BOOL send_motion(void)
++{
++    CGPoint pos, way;
++    int x, y;
++
++    if (!get_pointer_position(&pos)) return FALSE;
++    motion.looked = uptime_ns();
++
++    if (motion.unsettled)
++    {
++        if (is_past(pos)) return TRUE;
++        motion.unsettled = CGPointEqualToPoint(pos, motion.put);
++    }
++
++    /* It's far away, and macOS hasn't said a word of it: it was in Mission Control, for one. */
++    if (motion.looked - motion.moved > 100000000 && !is_near(pos, motion.at))
++    {
++        motion.at = pos;
++        return FALSE;
++    }
++
++    way = cgpoint_win_from_mac(CGPointMake(pos.x - motion.at.x, pos.y - motion.at.y));
++    motion.at = pos;
++    motion.rest_x += way.x;
++    motion.rest_y += way.y;
++    x = motion.rest_x;
++    y = motion.rest_y;
++    if (!x && !y) return TRUE;
++    motion.rest_x -= x;
++    motion.rest_y -= y;
++
++    motion.time = NtGetTickCount();
++    if (!motion.alone) motion.alone = motion.looked;
++    macdrv_send_mouse_input(motion.hwnd, MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, motion.time, NULL);
++    return TRUE;
++}
++
++
++/* The pointer goes elsewhere, away from an edge. What the mouse has moved since the last look stays to be sent.
++ *
++ * A step of the mouse that meets the pointer on this way is still worked out from the old place, and that's where
++ * macOS says that the pointer is, until the next step, which starts from the new one. So for a moment a place near the
++ * old one says nothing (send_motion), and the step is counted here if it's there already, else when its event comes
++ * (macdrv_mouse_moved). */
++static void put_pointer(CGPoint pos)
++{
++    CGPoint past;
++
++    if (!get_pointer_position(&past) || !macdrv_warp_pointer(pos)) return;
++
++    motion.put = pos;
++    motion.put_at = uptime_ns();
++    motion.past = past;
++    motion.unsettled = TRUE;
++    if (get_pointer_position(&past) && is_past(past)) motion.past = past;
++    motion.at.x += pos.x - motion.past.x;
++    motion.at.y += pos.y - motion.past.y;
++}
++
++
++bool macdrv_motion_active(void)
++{
++    return ReadNoFence(&motion.active);
++}
++
++
+ /***********************************************************************
++ *              macdrv_start_motion
++ *
++ * From now on the pointer's way is sent as motion. The program knows it up to
++ * the place at, which is also where macOS last said that the pointer is.
++ */
++void macdrv_start_motion(HWND hwnd, CGPoint at)
++{
++    sigset_t sigset;
++
++    lock_motion(&sigset);
++    motion.hwnd = hwnd;
++    motion.at = motion.told = at;
++    motion.put_at = 0;
++    motion.unsettled = FALSE;
++    motion.rest_x = motion.rest_y = 0;
++    motion.moved = uptime_ns();
++    motion.alone = 0;
++    motion.active = TRUE;
++    NtUserSetProp(hwnd, motion_prop, (HANDLE)1);
++    unlock_motion(&sigset);
++}
++
++
++/***********************************************************************
++ *              macdrv_stop_motion
++ *
++ * With send, the way up to now is still the program's. Returns false if the
++ * pointer was used elsewhere, and should stay where it is.
++ */
++bool macdrv_stop_motion(bool send)
++{
++    sigset_t sigset;
++    BOOL ret = TRUE;
++
++    lock_motion(&sigset);
++    if (motion.active)
++    {
++        if (send) ret = send_motion();
++        motion.active = FALSE;
++        NtUserRemoveProp(motion.hwnd, motion_prop);
++    }
++    unlock_motion(&sigset);
++    return ret;
++}
++
++
++/***********************************************************************
++ *              macdrv_send_motion
++ *
++ * Sends the way up to now. A click or the wheel comes next: its time mustn't
++ * be before the motion's.
++ */
++void macdrv_send_motion(unsigned long *time)
++{
++    sigset_t sigset;
++
++    lock_motion(&sigset);
++    if (motion.active) send_motion();
++    if ((int)(motion.time - (DWORD)*time) > 0) *time = motion.time;
++    unlock_motion(&sigset);
++}
++
++
++/* The part of the mouse's way that an edge of the room has swallowed. macOS tells the whole way: it begins that much
++ * further back than where the pointer was. */
++static double swallowed(double from, double told, double to, double low, double high)
++{
++    double part = told - from;
++
++    if (part > 2 && fmax(told, to) + part > high - 1) return part;
++    if (part < -2 && fmin(told, to) + part < low + 1) return part;
++    return 0;
++}
++
++
++/***********************************************************************
++ *              macdrv_mouse_moved
++ *
++ * macOS says that the mouse moved from one place to another, at time (in ns).
++ * room is where the pointer can go; astray, it isn't over the window any more.
++ * Returns false if the program has left its cursor alone for a second while the
++ * mouse moved.
++ */
++bool macdrv_mouse_moved(CGPoint from, CGPoint to, uint64_t time, CGRect room, bool astray)
++{
++    double x, y;              /* how far the pointer is from the middle of the room */
++    sigset_t sigset;
++    uint64_t now;
++    BOOL ret;
++
++    lock_motion(&sigset);
++    now = uptime_ns();
++
++    if (now - motion.moved <= 100000000)
++    {
++        motion.at.x -= swallowed(from.x, motion.told.x, to.x, CGRectGetMinX(room), CGRectGetMaxX(room));
++        motion.at.y -= swallowed(from.y, motion.told.y, to.y, CGRectGetMinY(room), CGRectGetMaxY(room));
++    }
++    /* after a rest the mouse can go on from another place, when it was used elsewhere in the meantime */
++    else if (!is_near(from, motion.told)) motion.at = from;
++
++    if (time > motion.put_at) motion.unsettled = FALSE;
++    else if (CGPointEqualToPoint(motion.told, motion.past) && is_past(to))
++    {
++        /* a step that met the pointer on its way elsewhere */
++        motion.at.x -= to.x - motion.past.x;
++        motion.at.y -= to.y - motion.past.y;
++        motion.past = to;
++    }
++
++    motion.told = to;
++    motion.moved = now;
++    send_motion();
++
++    /* Halfway to an edge it goes back, and a bit beyond the middle: the mouse mostly moves on the same way. */
++    x = motion.at.x - CGRectGetMidX(room);
++    y = motion.at.y - CGRectGetMidY(room);
++    if ((astray && time > motion.put_at) || fabs(x) > CGRectGetWidth(room) / 4 || fabs(y) > CGRectGetHeight(room) / 4)
++        put_pointer(CGPointMake(floor(CGRectGetMidX(room) - x / 2), floor(CGRectGetMidY(room) - y / 2)));
++    ret = !motion.alone || now < motion.alone + 1000000000;
++    unlock_motion(&sigset);
++
++    return ret;
++}
++
++
++/***********************************************************************
++ *              PollCursorPos (MACDRV.@)
++ *
++ * The program looks for the cursor or for messages. The pointer is read again
++ * unless that was done less than age ms ago.
++ */
++void macdrv_PollCursorPos(UINT age)
++{
++    sigset_t sigset;
++    uint64_t now;
++
++    if (!macdrv_motion_active()) return;
++
++    lock_motion(&sigset);
++    now = uptime_ns();
++    /* only while macOS says that the mouse moves over the window */
++    if (motion.active && now - motion.moved < 50000000 && now - motion.looked > age * 1000000ull) send_motion();
++    unlock_motion(&sigset);
++}
++
++
++/* The program puts its cursor somewhere. Returns whether the pointer stays where it is. */
++static BOOL cursor_was_put(void)
++{
++    sigset_t sigset;
++    BOOL active;
++    HWND hwnd;
++
++    lock_motion(&sigset);
++    if ((active = motion.active)) motion.alone = 0;
++    unlock_motion(&sigset);
++    if (active) return TRUE;
++
++    /* Another process can have the mouse: Steam's client moves the cursor for a controller, for one. */
++    hwnd = NtUserGetForegroundWindow();
++    return hwnd && NtUserGetProp(hwnd, motion_prop);
++}
++
++
++/***********************************************************************
++ *              macdrv_win32_cursor_position
++ *
++ * Where Windows programs see the cursor.
++ */
++bool macdrv_win32_cursor_position(CGPoint *pos)
++{
++    BOOL ret;
++
++    SERVER_START_REQ(set_cursor)
++    {
++        /* no flags: nothing is set */
++        if ((ret = !wine_server_call(req))) *pos = CGPointMake(reply->new_x, reply->new_y);
++    }
++    SERVER_END_REQ;
++
++    return ret;
++}
++
++
++/***********************************************************************
+  *              copy_system_cursor_name
+  */
+ CFStringRef copy_system_cursor_name(ICONINFOEXW *info)
+@@ -667,16 +1002,16 @@
+ BOOL macdrv_GetCursorPos(LPPOINT pos)
+ {
+     CGPoint pt;
+-    BOOL ret;
+ 
+-    ret = macdrv_get_cursor_position(&pt);
+-    if (ret)
++    /* Meridian: while the pointer goes its own way, the server's position is the right one. */
++    if (!macdrv_motion_active() && get_pointer_position(&pt))
+     {
++        pt = cgpoint_win_from_mac(pt);
+         TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
+         pos->x = floor(pt.x);
+         pos->y = floor(pt.y);
+     }
+-    return ret;
++    return TRUE;
+ }
+ 
+ 
+@@ -817,7 +1152,11 @@
+  */
+ BOOL macdrv_SetCursorPos(INT x, INT y)
+ {
+-    BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
++    BOOL ret;
++
++    if (cursor_was_put()) return TRUE;  /* Meridian: the server has set it, and the motion comes on top of that */
++
++    ret = macdrv_set_cursor_position(CGPointMake(x, y));
+     if (ret)
+         TRACE("warped to %d,%d\n", x, y);
+     else

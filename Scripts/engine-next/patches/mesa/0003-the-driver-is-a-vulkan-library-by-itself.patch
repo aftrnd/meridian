@@ -1,0 +1,50 @@
+kk: The driver can be loaded as a Vulkan library itself.
+
+Programs are meant to load Khronos's loader, which finds the drivers and hands
+every call on. Here there is one driver, the engine brings it along, and only
+Wine loads it. With the three functions that Wine looks up in the file, no
+loader is needed, no file that names the driver, and nothing in the
+environment; and nothing else that is installed on the Mac for Vulkan gets into
+a game.
+
+--- a/src/kosmickrisp/vulkan/kk_instance.c
++++ b/src/kosmickrisp/vulkan/kk_instance.c
+@@ -14,6 +14,7 @@
+ #include "kk_dispatch_trampolines.h"
+ 
+ #include "vulkan/wsi/wsi_common.h"
++#include "wsi_common_entrypoints.h"
+ 
+ #include "util/build_id.h"
+ #include "util/driconf.h"
+@@ -261,3 +262,30 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+ {
+    return kk_GetInstanceProcAddr(instance, pName);
+ }
++
++/* What a program looks up in a Vulkan library itself, so that it can load this
++ * file as one, with no loader between them. (Wine looks for the third to see
++ * which kind of surface the library makes for its windows.)
++ */
++PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++   return kk_GetInstanceProcAddr(instance, pName);
++}
++
++PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetDeviceProcAddr(VkDevice device, const char *pName)
++{
++   return kk_GetDeviceProcAddr(device, pName);
++}
++
++#ifdef KK_USE_WSI_PLATFORM
++PUBLIC VKAPI_ATTR VkResult VKAPI_CALL
++vkCreateMetalSurfaceEXT(VkInstance instance,
++                        const VkMetalSurfaceCreateInfoEXT *pCreateInfo,
++                        const VkAllocationCallbacks *pAllocator,
++                        VkSurfaceKHR *pSurface)
++{
++   return wsi_CreateMetalSurfaceEXT(instance, pCreateInfo, pAllocator, pSurface);
++}
++#endif

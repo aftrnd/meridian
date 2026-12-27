@@ -1,0 +1,273 @@
+Windows: Ask what memory is before refusing to run it.
+
+FEX only runs code in memory it was told about: modules, VirtualAlloc and
+VirtualProtect. Nobody tells it about sections that a program maps itself, so
+code in such a view was refused with an access violation, although the program
+had asked for a view to execute. That is how a program can keep one view of
+its code to write and another to run.
+
+A refusal was also translated like any other code and stayed, so memory that
+was allowed to run later, again without a notification, was still refused.
+
+Now, when the address is in none of the known intervals, ask the system before
+saying no, and remember the answer. When the answer is no, forget the block
+that says so once it has raised its exception.
+
+Memory with PAGE_GUARD is left out of the intervals, since the first access to
+it has to raise its own exception and take the guard off. Before, running code
+there with the guard still on hung.
+
+The answer to the guest's exception is found while FEX handles it, and on
+ARM64EC the memory calls it makes for that come back to it as notifications.
+InSyscallCallback turns those off there, so ScopedCallbackDisable moves up.
+
+test/execute.c runs code from every kind of memory there is. Wine's own
+kernel32 tests for processes, modules and memory ended early at this and now
+run to their end (Dec 16 2026).
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -363,7 +363,23 @@
+   ImageTracker->HandleImageUnmap(Address, Size);
+ }
+ } // namespace
++
++class ScopedCallbackDisable {
++private:
++  bool Prev;
+ 
++public:
++  ScopedCallbackDisable() {
++    const auto CPUArea = GetCPUArea();
++    Prev = CPUArea.Area->InSyscallCallback;
++    CPUArea.Area->InSyscallCallback = true;
++  }
++
++  ~ScopedCallbackDisable() {
++    GetCPUArea().Area->InSyscallCallback = Prev;
++  }
++};
++
+ namespace Exception {
+ static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
+ static uintptr_t KiUserExceptionDispatcher;
+@@ -635,7 +651,12 @@
+   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+ 
+   BOOL FirstChance = TRUE;
+-  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
++  EXCEPTION_RECORD GuestRec;
++  {
++    ScopedCallbackDisable guard;
++    GuestRec =
++      FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance, *InvalidationTracker);
++  }
+   if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext.Cpsr &= ~(1 << 21); // PSTATE.SS
+   } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
+@@ -871,22 +892,6 @@
+   }
+ }
+ 
+-class ScopedCallbackDisable {
+-private:
+-  bool Prev;
+-
+-public:
+-  ScopedCallbackDisable() {
+-    const auto CPUArea = GetCPUArea();
+-    Prev = CPUArea.Area->InSyscallCallback;
+-    CPUArea.Area->InSyscallCallback = true;
+-  }
+-
+-  ~ScopedCallbackDisable() {
+-    GetCPUArea().Area->InSyscallCallback = Prev;
+-  }
+-};
+-
+ // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
+ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   auto Thread = CPUArea.ThreadState();
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -8,6 +8,8 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ 
++#include "InvalidationTracker.h"
++
+ namespace FEX::Windows {
+ 
+ static inline EXCEPTION_RECORD ReconstructExceptionRecordFromSynchronousFault(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+@@ -33,7 +35,8 @@
+ 
+ template<typename TReg>
+ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
+-                                                    const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {
++                                                    const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance,
++                                                    InvalidationTracker& Tracker) {
+   EXCEPTION_RECORD Dst = Src;
+   Dst.ExceptionAddress = reinterpret_cast<void*>(Rip);
+ 
+@@ -101,6 +104,7 @@
+       Dst.NumberParameters = 2;
+       Dst.ExceptionInformation[0] = EXCEPTION_EXECUTE_FAULT;
+       Dst.ExceptionInformation[1] = Fault.FaultAddress ? Fault.FaultAddress : Rip;
++      Dst.ExceptionCode = Tracker.HandleExecuteFault(Rip, Dst.ExceptionInformation[1]);
+       return Dst;
+     default: LogMan::Msg::EFmt("Unknown SIGSEGV trap: {}", Fault.TrapNo); break;
+     }
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -43,6 +43,23 @@
+   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 
++bool InvalidationTracker::AddExecutableInterval(const FEXCore::IntervalList<uint64_t>::Interval& Interval, ULONG Prot) {
++  const bool HasExec = ProtHasExec(Prot);
++  if ((Prot & PAGE_GUARD) || (!HasExec && !(DEPDisabled && ProtIsReadable(Prot)))) {
++    return false;
++  }
++
++  XIntervals.Insert(Interval);
++  if (ProtIsWritable(Prot)) {
++    LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", Interval.Offset, Interval.End);
++    RWXIntervals.Insert(Interval);
++  }
++  if (!HasExec) {
++    DEPPromotedIntervals.Insert(Interval);
++  }
++  return true;
++}
++
+ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+@@ -52,19 +69,7 @@
+ 
+     FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+ 
+-    const bool HasExec = ProtHasExec(Prot);
+-    const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
+-    const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
+-
+-    if (EffectiveExec) {
+-      XIntervals.Insert(ProtInterval);
+-      if (EffectiveRWX) {
+-        LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+-        RWXIntervals.Insert(ProtInterval);
+-      }
+-      if (DEPDisabled && !HasExec) {
+-        DEPPromotedIntervals.Insert(ProtInterval);
+-      }
++    if (AddExecutableInterval(ProtInterval, Prot)) {
+       return true;
+     } else if (XIntervals.Intersect(ProtInterval)) {
+       XIntervals.Remove(ProtInterval);
+@@ -109,11 +114,7 @@
+         const auto AlignedSize = (BaseAddress - AlignedBase + Info.RegionSize + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+         FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+ 
+-        XIntervals.Insert(ProtInterval);
+-        if (ProtIsWritable(Info.Protect)) {
+-          RWXIntervals.Insert(ProtInterval);
+-        }
+-        DEPPromotedIntervals.Insert(ProtInterval);
++        AddExecutableInterval(ProtInterval, Info.Protect);
+       }
+ 
+       Address = BaseAddress + Info.RegionSize;
+@@ -249,7 +250,49 @@
+ }
+ 
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+-  std::shared_lock Lock(IntervalsLock);
++  {
++    std::shared_lock Lock(IntervalsLock);
++    const auto Range = QueryKnownExecutableRange(Address);
++    if (Range.Size) {
++      return Range;
++    }
++  }
++
++  // There is no notification for sections that a program maps, other than images. JITs that keep one view of their
++  // code to write and another to execute do that, so ask what the memory is before saying no.
++  MEMORY_BASIC_INFORMATION Info;
++  std::unique_lock Lock(IntervalsLock);
++  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
++      Info.State != MEM_COMMIT) {
++    return {};
++  }
++  const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
++  if (!AddExecutableInterval({Base, Base + Info.RegionSize}, Info.Protect)) {
++    return {};
++  }
++  return QueryKnownExecutableRange(Address);
++}
++
++NTSTATUS InvalidationTracker::HandleExecuteFault(uint64_t RIP, uint64_t Address) {
++  NTSTATUS Status = STATUS_ACCESS_VIOLATION;
++  MEMORY_BASIC_INFORMATION Info;
++  if (!NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
++      Info.State == MEM_COMMIT && (Info.Protect & PAGE_GUARD)) {
++    // The first access to a page takes its guard off.
++    ULONG TmpProt;
++    void* TmpAddress = reinterpret_cast<void*>(Address);
++    SIZE_T TmpSize = 1;
++    NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Info.Protect & ~PAGE_GUARD, &TmpProt);
++    Status = STATUS_GUARD_PAGE_VIOLATION;
++  }
++
++  // Forget the block that ends in this fault: the next attempt may be allowed, and not every change is notified.
++  const auto Base = RIP & FEXCore::Utils::FEX_PAGE_MASK;
++  InvalidateIntervalInternal(Base, (Address & FEXCore::Utils::FEX_PAGE_MASK) + FEXCore::Utils::FEX_PAGE_SIZE - Base);
++  return Status;
++}
++
++FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryKnownExecutableRange(uint64_t Address) {
+   const auto XResult = XIntervals.Query(Address);
+   if (!XResult.Enclosed) {
+     return {};
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -8,6 +8,9 @@
+ #include <unordered_map>
+ #include <string_view>
+ 
++#include <windef.h>
++#include <winternl.h>
++
+ namespace FEXCore::Core {
+ struct InternalThreadState;
+ }
+@@ -41,7 +44,18 @@
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
++  // Called when the guest has reached an instruction at RIP that it may not execute, because of the memory at Address.
++  // Returns the code of the exception it gets.
++  NTSTATUS HandleExecuteFault(uint64_t RIP, uint64_t Address);
++
+ private:
++  // Adds memory with this protection to the intervals, if the guest may execute it. Returns whether it may.
++  // NOTE: Must be called with IntervalsLock held for writing.
++  bool AddExecutableInterval(const FEXCore::IntervalList<uint64_t>::Interval& Interval, ULONG Prot);
++
++  // NOTE: Must be called with IntervalsLock held.
++  FEXCore::HLE::ExecutableRangeInfo QueryKnownExecutableRange(uint64_t Address);
++
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -480,7 +480,8 @@
+   BOOL FirstChance = TRUE;
+ 
+   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
+-  FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
++  FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance,
++                                                              *InvalidationTracker);
+   if (Rec->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   }

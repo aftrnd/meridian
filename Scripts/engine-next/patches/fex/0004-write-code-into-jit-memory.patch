@@ -1,0 +1,284 @@
+Windows: Write translated code into the host's JIT memory.
+
+On macOS memory is writable or executable, not both, and Wine flips FEX's
+code pages between the two by faults: 15 us for every function that runs for
+the first time, with threads that take pages from each other. macOS has JIT
+memory for this, where each thread switches itself between writing and
+running and disturbs no other.
+
+So when the Unix helper says that the host works that way (a new function,
+SetJITWriteProtect, which Linux answers with "not supported"), FEX asks for
+its executable memory as JIT memory (an attribute of VirtualAlloc2 that Wine
+knows with patches/wine/0009) and holds a ScopedCodeWrite around every write
+to it:
+
+  - a compiled block, copied from its temporary buffer
+  - a block from the disk cache
+  - a block linked to another, and unlinked again
+  - an unaligned atomic patched into an ordinary access
+  - the dispatcher, once at the start
+  - a loaded code cache file
+
+On every other host the scope is an empty check of a null pointer, or nothing.
+
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -989,6 +989,7 @@
+ #else
+   // TODO: Implement lazy mapping on Windows
+ #ifdef _M_ARM64EC
++  Allocator::ScopedCodeWrite CodeWrite;
+   memcpy(Code.CodeBuffer.data() + StartOffset, Code.CodeBufferInFile.data() + StartOffset, Size);
+ #endif
+   for (size_t i = StartPage; i < EndPage; ++i) {
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -40,7 +40,10 @@
+ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+   : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
+   , CTX {ctx} {
+-  EmitDispatcher();
++  {
++    FEXCore::Allocator::ScopedCodeWrite CodeWrite;
++    EmitDispatcher();
++  }
+ 
+   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
+ }
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -520,6 +520,7 @@
+     BranchEmit.b(BranchOffset);
+   }
+ 
++  Allocator::ScopedCodeWrite CodeWrite;
+   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+ }
+@@ -531,6 +532,7 @@
+   // Restore branch +2 instructions to jump to the linker block
+   BranchEmit.b(0x2);
+ 
++  Allocator::ScopedCodeWrite CodeWrite;
+   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+ 
+@@ -598,9 +600,13 @@
+         GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
+     }
+ 
++    Allocator::ScopedCodeWrite CodeWrite;
+     std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+   } else {
++    Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
++
++    Allocator::ScopedCodeWrite CodeWrite;
+     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+ #ifdef ARCHITECTURE_arm64
+@@ -613,8 +619,6 @@
+     LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
+     std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
+     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+-
+-    Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+   }
+ 
+   return HostCode;
+@@ -1136,6 +1140,7 @@
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+ 
+     // Copy over CodeBuffer contents
++    Allocator::ScopedCodeWrite CodeWrite;
+     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+   }
+ 
+@@ -1181,7 +1186,10 @@
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+ 
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+-  memcpy(Dest, HostBytes.data(), HostBytes.size());
++  {
++    Allocator::ScopedCodeWrite CodeWrite;
++    memcpy(Dest, HostBytes.data(), HostBytes.size());
++  }
+   ClearICache(Dest, HostBytes.size());
+ 
+   CPUBackend::CompiledCode Result;
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -409,6 +409,7 @@
+ 
+ VirtualNamePtr VirtualName {VirtualNameNOP};
+ VirtualTHPPtr VirtualTHPControl {VirtualTHPNOP};
++JITWriteProtectPtr JITWriteProtect {};
+ 
+ void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
+   VirtualName = Ptrs.VirtualName;
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2103,6 +2103,8 @@
+   // Lock code mutex during any SIGBUS handling that potentially changes code.
+   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
+   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
++  // The lock is in the block's tail, so taking it is a write to the code as well.
++  FEXCore::Allocator::ScopedCodeWrite CodeWrite;
+   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
+ 
+   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -41,6 +41,15 @@
+   VirtualNamePtr VirtualName;
+   VirtualTHPPtr VirtualTHPControl;
+ };
++
++// Set where the host lets a thread either write or execute JIT memory but not both at once (macOS): called with false
++// before this thread writes code and with true after. Null everywhere else. See ScopedCodeWrite.
++using JITWriteProtectPtr = void (*)(bool Protect);
++FEX_DEFAULT_VISIBILITY extern JITWriteProtectPtr JITWriteProtect;
++
++// Attribute for VirtualAlloc2: memory for which the above applies. Understood by Wine with the matching patch, and only
++// asked for when JITWriteProtect is set.
++static constexpr uint64_t MEM_ATTRIBUTE_HOST_JIT = 0x4000'0000;
+ FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
+ #endif
+ FEX_DEFAULT_VISIBILITY void ClearHooks();
+@@ -49,17 +58,25 @@
+ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
+   // Allocate top-down to avoid polluting the lower VA space, as even on 64-bit some programs (i.e. LuaJIT) require allocations below 4GB.
+   DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
++  if (!Execute) {
++    return ::VirtualAlloc(Base, Size, Flags, PAGE_READWRITE);
++  }
++
++  uint64_t Attributes = 0;
+ #ifdef ARCHITECTURE_arm64ec
+-  MEM_EXTENDED_PARAMETER Parameter {};
+-  if (Execute) {
+-    Parameter.Type = MemExtendedParameterAttributeFlags;
+-    Parameter.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+-  };
+-  return ::VirtualAlloc2(nullptr, Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, Execute ? &Parameter : nullptr,
+-                         Execute ? 1 : 0);
+-#else
+-  return ::VirtualAlloc(Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
++  Attributes |= MEM_EXTENDED_PARAMETER_EC_CODE;
+ #endif
++  if (JITWriteProtect && Commit) {
++    Attributes |= MEM_ATTRIBUTE_HOST_JIT;
++  }
++  if (!Attributes) {
++    return ::VirtualAlloc(Base, Size, Flags, PAGE_EXECUTE_READWRITE);
++  }
++
++  MEM_EXTENDED_PARAMETER Parameter {};
++  Parameter.Type = MemExtendedParameterAttributeFlags;
++  Parameter.ULong64 = Attributes;
++  return ::VirtualAlloc2(nullptr, Base, Size, Flags, PAGE_EXECUTE_READWRITE, &Parameter, 1);
+ }
+ 
+ inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
+@@ -148,6 +165,29 @@
+ 
+ #endif
+ 
++// Held by a thread while it writes to memory that holds translated code. Not to be nested, and nothing in its scope may
++// run translated code or leave by a jump.
++class ScopedCodeWrite final {
++public:
++#ifdef _WIN32
++  ScopedCodeWrite() {
++    if (JITWriteProtect) {
++      JITWriteProtect(false);
++    }
++  }
++  ~ScopedCodeWrite() {
++    if (JITWriteProtect) {
++      JITWriteProtect(true);
++    }
++  }
++#else
++  ScopedCodeWrite() {}
++  ~ScopedCodeWrite() {}
++#endif
++  ScopedCodeWrite(const ScopedCodeWrite&) = delete;
++  ScopedCodeWrite& operator=(const ScopedCodeWrite&) = delete;
++};
++
+ // Memory allocation routines to be defined externally.
+ // This allows to use jemalloc for emulation while using the normal allocator
+ // for host tools without building FEXCore twice.
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -43,6 +43,13 @@
+       : "memory");
+ }
+ #endif
++static void JITWriteProtect(bool Protect) {
++  FEXUnixLib_SetJITWriteProtect Args {
++    .Protect = Protect,
++  };
++  Call(FEXUnixLibFunctions::SetJITWriteProtect, &Args);
++}
++
+ bool Init(HMODULE NtDll) {
+   const auto Sym = GetProcAddress(NtDll, "__wine_unix_call_dispatcher");
+   WineServerHandleToFd = reinterpret_cast<wine_server_handle_to_fd_t>(GetProcAddress(NtDll, "wine_server_handle_to_fd"));
+@@ -89,6 +96,14 @@
+ 
+   // Give a log saying that the unix lib was loaded.
+   LogMan::Msg::IFmt("FEX: Loaded FEXUnixLib");
++
++  // Before anything allocates memory for code. A thread starts out protected, so this changes nothing but the answer.
++  FEXUnixLib_SetJITWriteProtect Args {
++    .Protect = true,
++  };
++  if (Call(FEXUnixLibFunctions::SetJITWriteProtect, &Args) == STATUS_SUCCESS) {
++    FEXCore::Allocator::JITWriteProtect = JITWriteProtect;
++  }
+   return true;
+ }
+ 
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -192,6 +192,10 @@
+   return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS FEXUnixLib_SetJITWriteProtectHandler(void*) {
++  return STATUS_NOT_SUPPORTED;
++}
++
+ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
+   FEXUnixLib_SetHardwareTSOControlHandler,
+   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
+@@ -202,6 +206,7 @@
+   FEXUnixLib_MapFileHandler,
+   FEXUnixLib_GetPIDHandler,
+   FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler,
++  FEXUnixLib_SetJITWriteProtectHandler,
+ };
+ 
+ static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
+--- a/Source/Windows/UnixLib/FEXUnixLib.h
++++ b/Source/Windows/UnixLib/FEXUnixLib.h
+@@ -13,6 +13,7 @@
+   MapFile,
+   GetPID,
+   CheckSupportsTPIDRRO_CPU,
++  SetJITWriteProtect,
+   MAX,
+ };
+ 
+@@ -71,3 +72,9 @@
+   uint32_t Result;
+ };
+ static_assert(sizeof(FEXUnixLib_CheckSupportsTPIDRRO_CPU) == 4);
++
++// Only where a thread can either write or execute JIT memory (macOS). Not supported anywhere else.
++struct FEXUnixLib_SetJITWriteProtect {
++  bool Protect;
++};
++static_assert(sizeof(FEXUnixLib_SetJITWriteProtect) == 1);

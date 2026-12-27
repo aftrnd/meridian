@@ -1,0 +1,94 @@
+Give back the wake-up that was the program's.
+
+Windows wakes a waiting thread with an alert, and a thread has only one. A
+32-bit program's own ntdll is translated code: it enters itself in a queue,
+then waits for the alert. Between the two FEX may have to wait for one of
+its locks, on the same thread and with the same alert. A wake-up that came
+then was the program's, but FEX's wait took it, saw its lock still held and
+waited on. The program then waited for what had already been: about one start
+in thirty of a program with many short threads (test/newcode.c, 32-bit) stood
+still for five seconds at the loader's lock, whose wait has a limit. Others
+have none (Dec 16 2026).
+
+FEX now leaves the alert as it found it: once a wait of its own is over, it
+gives one back. One too many is harmless, every wait looks at its lock again.
+test/wakeup.c provokes it: 15 of 20 runs lost a wake-up before, 0 of 200 now.
+
+--- a/Source/Windows/Common/WinAPI/Sync.cpp
++++ b/Source/Windows/Common/WinAPI/Sync.cpp
+@@ -6,6 +6,7 @@
+ #include <cstdlib>
+ #include <cstdio>
+ #include <cstdint>
++#include <cstring>
+ #include <cerrno>
+ #include <ntstatus.h>
+ #include <winternl.h>
+@@ -13,11 +14,30 @@
+ #include <processenv.h>
+ #include "../Priv.h"
+ 
++extern "C" NTSYSAPI NTSTATUS NTAPI NtAlertThreadByThreadId(HANDLE ThreadId);
++
++namespace {
++// Windows wakes a thread from its locks and from RtlWaitOnAddress with an alert, and a thread has only one. A 32-bit
++// program's ntdll is translated code: it enters itself in a queue, then waits for the alert, and between the two FEX may
++// have to wait for a lock of its own. An alert that comes then is the program's, but FEX's wait takes it, finds its lock
++// still held and waits on, and the program is never woken. So once a wait here is over, the alert is given back. One too
++// many does no harm: whoever waits for it looks whether it was meant, as here.
++void GiveBackAlert() {
++  NtAlertThreadByThreadId(ULongToHandle(GetCurrentThreadId()));
++}
++} // namespace
++
+ WINBOOL WaitOnAddress(volatile void* Address, void* CompareAddress, SIZE_T AddressSize, DWORD dwMilliseconds) {
+   LARGE_INTEGER Time;
+   // A negative value indicates a relative time measured in 100ns intervals.
+   Time.QuadPart = static_cast<ULONGLONG>(dwMilliseconds) * -10000;
+-  return RtlWaitOnAddress(const_cast<void*>(Address), CompareAddress, AddressSize, dwMilliseconds == INFINITE ? nullptr : &Time) == STATUS_SUCCESS;
++  NTSTATUS Status;
++  // The caller would look at the value and wait again, and be woken at once by the alert given back here. So this looks.
++  do {
++    Status = RtlWaitOnAddress(const_cast<void*>(Address), CompareAddress, AddressSize, dwMilliseconds == INFINITE ? nullptr : &Time);
++  } while (Status == STATUS_SUCCESS && memcmp(const_cast<void*>(Address), CompareAddress, AddressSize) == 0);
++  GiveBackAlert();
++  return Status == STATUS_SUCCESS;
+ }
+ 
+ void WakeByAddressAll(PVOID Address) {
+@@ -33,7 +53,11 @@
+ }
+ 
+ void AcquireSRWLockExclusive(PSRWLOCK SRWLock) {
++  if (RtlTryAcquireSRWLockExclusive(SRWLock)) {
++    return;
++  }
+   RtlAcquireSRWLockExclusive(SRWLock);
++  GiveBackAlert();
+ }
+ 
+ void ReleaseSRWLockExclusive(PSRWLOCK SRWLock) {
+@@ -41,7 +65,11 @@
+ }
+ 
+ void AcquireSRWLockShared(PSRWLOCK SRWLock) {
++  if (RtlTryAcquireSRWLockShared(SRWLock)) {
++    return;
++  }
+   RtlAcquireSRWLockShared(SRWLock);
++  GiveBackAlert();
+ }
+ 
+ void ReleaseSRWLockShared(PSRWLOCK SRWLock) {
+@@ -61,7 +89,11 @@
+ }
+ 
+ DLLEXPORT_FUNC(void, EnterCriticalSection, (LPCRITICAL_SECTION lpCriticalSection)) {
++  if (RtlTryEnterCriticalSection(lpCriticalSection)) {
++    return;
++  }
+   RtlEnterCriticalSection(lpCriticalSection);
++  GiveBackAlert();
+ }
+ 
+ DLLEXPORT_FUNC(void, LeaveCriticalSection, (LPCRITICAL_SECTION lpCriticalSection)) {

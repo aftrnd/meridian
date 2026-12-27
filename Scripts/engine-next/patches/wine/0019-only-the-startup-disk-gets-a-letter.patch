@@ -1,0 +1,53 @@
+mountmgr.sys: Only the startup disk gets a drive letter, unless asked for.
+
+Wine read every mounted volume when a bottle started (its label file, its
+properties) and gave each a letter. For an external drive that is a read of
+the person's files, which macOS asks them to allow in the name of the app
+that started the game, and a game could list the drive. Now only "/" is
+used unless WINE_MOUNTED_VOLUMES names more ("all", or mount points
+separated by ':'). A game on another disk is still reached through Z:.
+
+Taken unchanged from Alloy (github.com/FlakeIdea/alloy, patches/wine/0017);
+Alloy's notes give its changes to Wine as LGPL-2.1-or-later, like Wine.
+
+--- a/dlls/mountmgr.sys/diskarb.c
++++ b/dlls/mountmgr.sys/diskarb.c
+@@ -94,6 +94,38 @@
+     {
+         TRACE( "ignoring volume %s, uuid %s: no macOS volume path\n", device, wine_dbgstr_guid(guid_ptr) );
+         goto done;
++    }
++
++    /* Other disks are not shown to Windows programs unless asked for: looking at one (its label file, its
++     * properties) is a read of the person's external drive, which macOS asks them about in the name of the app
++     * that started the game. WINE_MOUNTED_VOLUMES: unset or empty = only the startup disk; "all" = every volume, as
++     * Wine does by itself; else mount points separated by ':'. A game on another disk is still reached through Z:. */
++    if (strcmp( mount_point, "/" ))
++    {
++        const char *shown = getenv( "WINE_MOUNTED_VOLUMES" );
++        BOOL show = FALSE;
++
++        if (shown && !strcmp( shown, "all" )) show = TRUE;
++        else if (shown)
++        {
++            size_t len = strlen( mount_point );
++            const char *p = shown;
++
++            while (*p)
++            {
++                const char *end = strchr( p, ':' );
++                size_t n = end ? (size_t)(end - p) : strlen( p );
++
++                if (n == len && !memcmp( p, mount_point, len )) { show = TRUE; break; }
++                p += n;
++                if (*p == ':') p++;
++            }
++        }
++        if (!show)
++        {
++            TRACE( "ignoring volume %s: not in WINE_MOUNTED_VOLUMES\n", device );
++            goto done;
++        }
+     }
+ 
+     if (CFURLCopyResourcePropertyForKey( volume_url, kCFURLVolumeIsBrowsableKey, &ref, NULL ))

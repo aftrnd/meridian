@@ -1,0 +1,206 @@
+WOW64: A Unix call carries what a call of a function does.
+
+A 32-bit program's way into macOS code (Vulkan and Metal, for every command of
+a frame) is the instruction int 2e. FEX treated it like a system call: all
+registers, vector and x87 ones included, went into the thread's 32-bit context
+and all came back from there. That took 35 of the 81 ns of a Vulkan call that
+does nothing (M5 Ultra, Dec 20 2026).
+
+To the program it is a function call. It keeps Ebx, Esi, Edi, Ebp and Esp, and
+nothing the caller needs is in the flags, the vector registers or the x87
+stack. Wine's own wow64cpu for x86 carries no more than that either. So the
+integer registers go to the context, where a thread that suspends this one
+reads them and a callback into 32-bit code starts from them, and the float
+state stays where it is. On the way back they are all that's loaded, unless
+another thread has sent this one elsewhere or set a breakpoint on it.
+
+A Vulkan call in a 32-bit program: 81 ns before, 46 after. System calls still
+carry everything.
+
+test/crossing.c has the registers, float settings, callbacks in callbacks and
+threads suspended, sent elsewhere and given breakpoints during such calls.
+
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -119,6 +119,9 @@ struct FrontendThreadData {
+   EXCEPTION_RECORD TmpRecord {};
+   bool InLockedRWXRead {};
+   bool InCrossProcessWork {};
++  // The thread's own state has newer vector and x87 registers than its context: a Unix call left them there.
++  bool ContextLacksFloatState {};
++  WOW64_CONTEXT* WowContext {GetWow64Context()};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+ 
+   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+@@ -219,6 +222,30 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+ } // namespace
+ 
+ namespace Context {
++static void LoadFloatStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, const WOW64_CONTEXT* Context) {
++  auto& State = Thread->CurrentFrame->State;
++  const auto* XSave = reinterpret_cast<const XSAVE_FORMAT*>(Context->ExtendedRegisters);
++
++  const __uint128_t* Ymm = nullptr;
++  if ((Context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE) {
++    auto ContextEx = reinterpret_cast<const CONTEXT_EX*>(Context + 1);
++    const auto* XState = reinterpret_cast<const XSTATE*>(reinterpret_cast<const char*>(ContextEx) + ContextEx->XState.Offset);
++    static const __uint128_t ZeroYmm[8] {};
++    Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<const __uint128_t*>(&XState->YmmContext) : ZeroYmm;
++  }
++  CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
++  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
++
++  State.FCW = XSave->ControlWord;
++  State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
++  State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
++  State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (XSave->StatusWord >> 9) & 1;
++  State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (XSave->StatusWord >> 10) & 1;
++  State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
++  State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
++  State.AbridgedFTW = XSave->TagWord;
++}
++
+ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   auto& State = Thread->CurrentFrame->State;
+   WOW64_CONTEXT* Context = GetWow64Context();
+@@ -255,27 +282,9 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   State.ss_cached = 0;
+   State.ds_cached = 0;
+ 
+-  // Floating-point register state
+-  const auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
+-
+-  const __uint128_t* Ymm = nullptr;
+-  if ((Context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE) {
+-    auto ContextEx = reinterpret_cast<CONTEXT_EX*>(Context + 1);
+-    XSTATE* XState = reinterpret_cast<XSTATE*>(reinterpret_cast<char*>(ContextEx) + ContextEx->XState.Offset);
+-    static const __uint128_t ZeroYmm[8] {};
+-    Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<__uint128_t*>(&XState->YmmContext) : ZeroYmm;
++  if (!GetFrontendThreadData(Thread)->ContextLacksFloatState) {
++    LoadFloatStateFromWowContext(Thread, Context);
+   }
+-  CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
+-  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
+-
+-  State.FCW = XSave->ControlWord;
+-  State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (XSave->StatusWord >> 9) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (XSave->StatusWord >> 10) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
+-  State.AbridgedFTW = XSave->TagWord;
+ 
+   // If any of the debug register state changed then we need to invalidate.
+   const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
+@@ -334,12 +343,7 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   State.Dr7 = Context->Dr7;
+ }
+ 
+-void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+-  auto Thread = GetTLS().ThreadState();
+-  auto& State = Thread->CurrentFrame->State;
+-
+-  // General register state
+-
++static void StoreIntegerStateToWowContext(const FEXCore::Core::CPUState& State, WOW64_CONTEXT* Context) {
+   Context->Eax = State.gregs[FEXCore::X86State::REG_RAX];
+   Context->Ebx = State.gregs[FEXCore::X86State::REG_RBX];
+   Context->Ecx = State.gregs[FEXCore::X86State::REG_RCX];
+@@ -350,7 +354,6 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   Context->Esp = State.gregs[FEXCore::X86State::REG_RSP];
+ 
+   Context->Eip = State.rip;
+-  Context->EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+ 
+   Context->SegEs = State.es_idx;
+   Context->SegCs = State.cs_idx;
+@@ -358,6 +361,16 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   Context->SegDs = State.ds_idx;
+   Context->SegFs = State.fs_idx;
+   Context->SegGs = State.gs_idx;
++}
++
++void StoreWowContextFromState(WOW64_CONTEXT* Context) {
++  auto Thread = GetTLS().ThreadState();
++  auto& State = Thread->CurrentFrame->State;
++
++  // General register state
++
++  StoreIntegerStateToWowContext(State, Context);
++  Context->EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+ 
+   // Floating-point register state
+ 
+@@ -387,6 +400,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   Context->FloatSave.DataOffset = XSave->DataOffset;
+   Context->FloatSave.DataSelector = XSave->DataSelector;
+   Context->FloatSave.Cr0NpxState = XSave->StatusWord | 0xffff0000;
++  GetFrontendThreadData(Thread)->ContextLacksFloatState = false;
+ 
+   // Save the debug register state to the context.
+   Context->Dr0 = State.Dr[0];
+@@ -457,6 +471,44 @@ void LockJITContext() {
+   LoadStateFromWowContext(TLS.ThreadState());
+ }
+ 
++// Interrupts on, and the bit that is always one: what a Unix call leaves in the context for flags.
++static constexpr uint32_t UnixCallEFlags {0x202};
++
++// To the program a Unix call is a call of a function: it keeps Ebx, Esi, Edi, Ebp and Esp, and nothing it needs is in the
++// flags, the vector registers or on the x87 stack. So only the integer registers go to the context. Whoever suspends this
++// thread during the call reads them there (a garbage collector), and so does a callback into 32-bit code. The float state
++// stays in the thread's own state, where a callback finds it, as it finds it in the processor with Wine's own wow64cpu.
++void StoreWowContextForUnixCall(FEXCore::Core::InternalThreadState* Thread) {
++  auto* FrontendData = GetFrontendThreadData(Thread);
++  StoreIntegerStateToWowContext(Thread->CurrentFrame->State, FrontendData->WowContext);
++  FrontendData->WowContext->EFlags = UnixCallEFlags;
++  FrontendData->ContextLacksFloatState = true;
++}
++
++// Back from the Unix call that left with these two. Callbacks may have run on this thread's state in between; Wine puts
++// their context back as it was.
++void LoadStateAfterUnixCall(FEXCore::Core::InternalThreadState* Thread, uint32_t Eip, uint32_t Esp) {
++  auto& State = Thread->CurrentFrame->State;
++  const auto* Context = GetFrontendThreadData(Thread)->WowContext;
++
++  const bool DebugRegistersChanged = ((Context->Dr0 ^ State.Dr[0]) | (Context->Dr1 ^ State.Dr[1]) | (Context->Dr2 ^ State.Dr[2]) |
++                                      (Context->Dr3 ^ State.Dr[3]) | (Context->Dr6 ^ State.Dr6) | (Context->Dr7 ^ State.Dr7)) != 0;
++  if (Context->Eip != Eip || Context->Esp != Esp || Context->EFlags != UnixCallEFlags || DebugRegistersChanged) [[unlikely]] {
++    // Another thread sent this one elsewhere, or set a breakpoint.
++    LoadStateFromWowContext(Thread);
++    return;
++  }
++
++  State.gregs[FEXCore::X86State::REG_RBX] = Context->Ebx;
++  State.gregs[FEXCore::X86State::REG_RCX] = Context->Ecx;
++  State.gregs[FEXCore::X86State::REG_RDX] = Context->Edx;
++  State.gregs[FEXCore::X86State::REG_RSI] = Context->Esi;
++  State.gregs[FEXCore::X86State::REG_RDI] = Context->Edi;
++  State.gregs[FEXCore::X86State::REG_RBP] = Context->Ebp;
++  State.gregs[FEXCore::X86State::REG_RSP] = Esp;
++  State.rip = Eip;
++}
++
+ void UnlockJITContext() {
+   CHPE_V2_CPU_AREA_INFO* CpuArea = GetTLS().CpuArea();
+   CpuArea->InSimulation = 0;
+@@ -572,13 +624,15 @@ public:
+         ULONG32 Args;
+       }* StackArgs = reinterpret_cast<StackLayout*>(ReturnRSP);
+ 
+-      Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
++      ReturnRSP += sizeof(StackLayout);
++      Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
+       Frame->State.rip = ReturnRIP;
+ 
+-      Context::FlushThreadStateContext();
++      Context::StoreWowContextForUnixCall(Frame->Thread);
+       Context::UnlockJITContext();
+       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+-      Context::LockJITContext();
++      GetTLS().CpuArea()->InSimulation = -1;
++      Context::LoadStateAfterUnixCall(Frame->Thread, ReturnRIP, ReturnRSP);
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];

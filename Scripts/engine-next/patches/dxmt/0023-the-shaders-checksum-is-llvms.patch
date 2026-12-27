@@ -1,0 +1,47 @@
+dxmt: The checksum in a shader library is LLVM's SHA-256.
+
+DXMT had one of its own, a file whose heading gives no licence beyond "as is". LLVM,
+which DXMT links already, has the same function under a licence that is clear, so the
+file is not built in any more. The checksums are the same: 609 inputs from nothing to 200 KB, none differs.
+
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -1,6 +1,8 @@
+ #include "metallib_writer.hpp"
++#include "llvm/ADT/StringExtras.h"
+ #include "llvm/Bitcode/BitcodeWriter.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/Support/SHA256.h"
+ 
+ using namespace llvm;
+ 
+@@ -29,8 +31,7 @@
+   raw_svector_ostream bitcode_stream(bitcode);
+   WriteBitcodeToFile(module, bitcode_stream, false, nullptr, true);
+ 
+-  auto hash =
+-    compute_sha256_hash((const uint8_t *)bitcode.data(), bitcode.size());
++  auto hash = SHA256::hash(arrayRefFromStringRef(bitcode_stream.str()));
+ 
+   raw_svector_ostream public_metadata_stream(public_metadata);
+   raw_svector_ostream private_metadata_stream(private_metadata);
+--- a/src/airconv/metallib_writer.hpp
++++ b/src/airconv/metallib_writer.hpp
+@@ -1,7 +1,7 @@
+ #pragma once
+ #include "llvm/IR/Module.h"
++#include <array>
+ #include <cstdint>
+-#include "sha256.hpp"
+ 
+ namespace dxmt::metallib {
+ 
+@@ -72,7 +72,7 @@
+ struct __attribute__((packed)) MTLB_HASH_TAG {
+   MTLBFourCC TAG = MTLBFourCC::Hash;
+   uint16_t TAG_SIZE = 0x20;
+-  sha256_hash hash;
++  std::array<uint8_t, 32> hash;
+ };
+ 
+ struct __attribute__((packed)) MTLB_OFFT_TAG {

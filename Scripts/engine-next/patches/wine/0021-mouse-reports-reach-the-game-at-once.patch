@@ -1,0 +1,55 @@
+winemac.drv: Mouse reports from the GameController framework reach the game at once.
+
+Wine 12 reads the mouse through the GameController framework on macOS 14 and
+later and sends each report as raw input with no flags. win32u keeps a report
+like that until an event for a window comes, then sends what it kept. The X11
+and Wayland drivers flush after each batch of events (an input with
+MOUSEEVENTF_MOVE_NOCOALESCE and no motion); the Mac driver never did. So a
+report waited for macOS's next mouse move, and the last report of a motion
+waited until the mouse moved again: part of a motion could reach a game that
+turns its camera by raw input one move late, and the end of a motion only
+when the mouse moved again.
+
+Each report is now sent with MOUSEEVENTF_MOVE_NOCOALESCE, which sends what was
+kept and the report together (Dec 18 2026). WINE_MAC_HOLD_MOUSE_REPORTS=1
+keeps the old way, to compare the two.
+
+--- a/dlls/winemac.drv/cocoa_gcmouse.m	2026-12-18 17:54:05
++++ b/dlls/winemac.drv/cocoa_gcmouse.m	2026-12-18 17:54:14
+@@ -28,6 +28,8 @@
+ 
+ 
+ static NSMutableSet<GCMouse *> *configured_mice;
++/* Meridian: WINE_MAC_HOLD_MOUSE_REPORTS=1 holds them back as before, to compare the two. */
++static BOOL send_reports_at_once = YES;
+ 
+ 
+ static void configure_mouse(GCMouse *mouse)
+@@ -50,7 +52,12 @@
+         remainder_y -= raw.data[0].y;
+ 
+         raw.count = 1;
+-        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
++        /* Meridian: each report reaches the game at once. Without MOUSEEVENTF_MOVE_NOCOALESCE, win32u keeps a
++         * report until an event for a window comes: the X11 and Wayland drivers send that flush after each batch,
++         * this driver never did. So a report waited for macOS's next mouse move, and the last of a motion waited
++         * until the mouse moved again. */
++        macdrv_send_mouse_input(NULL, send_reports_at_once ? MOUSEEVENTF_MOVE_NOCOALESCE : 0, 0, 0, 0,
++                                NtGetTickCount(), &raw);
+     }];
+ 
+     [configured_mice addObject:mouse];
+@@ -70,9 +77,13 @@
+ {
+     NSNotificationCenter *center;
+     GCMouse *mouse;
++    const char *hold;
+ 
+     if (@available(macOS 14.0, *))
+     {
++        hold = getenv("WINE_MAC_HOLD_MOUSE_REPORTS");
++        send_reports_at_once = !(hold && hold[0] == '1');
++
+         center = [NSNotificationCenter defaultCenter];
+         configured_mice = [[NSMutableSet alloc] init];
+ 

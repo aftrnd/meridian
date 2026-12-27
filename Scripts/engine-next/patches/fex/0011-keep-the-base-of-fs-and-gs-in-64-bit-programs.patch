@@ -1,0 +1,70 @@
+ARM64EC: Keep the base of FS and GS when a program loads them.
+
+In a 64-bit Windows program GS is the way to the TEB. Its base is not in the
+descriptor the selector names, and Windows keeps it when a program loads the
+selector that is there already. Wine's source notes that some copy protections
+do this. FEX took the base from its table of descriptors, which has none for
+it, so after "push gs; pop gs" the program had no TEB and crashed or hung at
+its next call, and "mov gs, ax" was refused as an invalid instruction.
+
+Now loading FS or GS stores the selector and leaves the base. The table of
+descriptors was never cleared either. (Dec 16 2026)
+
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1279,7 +1279,7 @@
+       break;
+     case FEXCore::X86State::REG_RBP: // GS
+     case FEXCore::X86State::REG_R13: // GS
+-      if (!Is64BitMode) {
++      if (!Is64BitMode || KeepsFSAndGSBase) {
+         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
+         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
+       } else {
+@@ -1289,7 +1289,7 @@
+       break;
+     case FEXCore::X86State::REG_RSP: // FS
+     case FEXCore::X86State::REG_R12: // FS
+-      if (!Is64BitMode) {
++      if (!Is64BitMode || KeepsFSAndGSBase) {
+         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
+         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX);
+       } else {
+@@ -4306,6 +4306,11 @@
+ }
+ 
+ void OpDispatchBuilder::UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg) {
++  if (KeepsFSAndGSBase && (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX ||
++                           SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX)) {
++    return;
++  }
++
+   // Use BFE to extract the selector index in bits [15,3] of the segment register.
+   // In some cases the upper 16-bits of the 32-bit GPR contain garbage to ignore.
+   auto GDT = _Bfe(OpSize::i32Bit, 1, 2, Segment);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1617,6 +1617,12 @@
+   Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
+   Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
+ 
++  // 64-bit Windows programs can load any selector into FS and GS: GS stays at the TEB and FS at zero.
++#ifdef ARCHITECTURE_arm64ec
++  static constexpr bool KeepsFSAndGSBase = true;
++#else
++  static constexpr bool KeepsFSAndGSBase = false;
++#endif
+   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
+ 
+   Ref LoadGPRRegister(uint32_t GPR, IR::OpSize Size = OpSize::iInvalid, uint8_t Offset = 0, bool AllowUpperGarbage = false);
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1268,7 +1268,7 @@
+ 
+   // Default segment setup.
+   auto Frame = Thread->CurrentFrame;
+-  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32];
++  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32]();
+ 
+   // Setup initial code-segment GDT
+   auto& GDT = NewSegments[FEXCore::Core::CPUState::DEFAULT_USER_CS];

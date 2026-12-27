@@ -1,0 +1,186 @@
+d3d9: Say that restart is on for a strip whose indices cannot be the restart value.
+
+Direct3D 9 has no restart index: in a strip, 0xFFFF is a vertex like any other,
+so every strip, fan and line strip was drawn with restart off. Metal cannot turn
+restart off. A Vulkan driver on Metal (KosmicKrisp) therefore rewrites the
+indices of each such draw to 32 bits with a compute pass first, and the render
+pass has to end for it. A game that draws its world as indexed strips then has
+one render pass for every draw, and on a GPU that renders in tiles each pass
+loads and stores the whole picture. Fallout: New Vegas at 2560x1440, Dec 21
+2026: about 1,030 render passes for 1,190 draws a frame, the GPU at work 92 to
+100% of the time, 8 to 16 frames a second.
+
+Every index of a draw lies in the range of vertices the application names
+(MinVertexIndex, NumVertices). A 16-bit index is 0xFFFF only if that range
+reaches it, and a 32-bit index is never its restart value. For all other draws
+"restart on" changes nothing that is drawn and leaves such a driver nothing to
+rewrite. Draws without indices say the same, so that one pipeline serves a
+shader's strips either way. A strip that does use 0xFFFF as a vertex is drawn
+with restart off as before.
+
+run-strips.sh, 1,000 draws a frame at 2560x1440, a 32-bit program: indexed
+16-bit strips 37.5 frames a second and 1,014 render passes a frame before, 120.0
+(the limit) and 3 after; strips handed over with the call 22.9 before, 120.0
+after; a strip with 0xFFFF as a vertex is rewritten as before; all pictures the
+same.
+
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -3136,7 +3136,12 @@
+     UploadPerDrawData(MinVertexIndex, NumVertices, StartIndex, indexCount,
+       BaseVertexIndex, &dynamicSysmemVBOs, &dynamicSysmemIBO);
+ 
+-    PrepareDraw(PrimitiveType, !dynamicSysmemVBOs, !dynamicSysmemIBO);
++    D3D9Format indexFormat = likely(m_state.indices != nullptr)
++      ? m_state.indices->GetCommonBuffer()->Desc()->Format
++      : D3D9Format::INDEX32;
++
++    PrepareDraw(PrimitiveType, !dynamicSysmemVBOs, !dynamicSysmemIBO,
++      IsRestartIndexUnused(indexFormat, MinVertexIndex, NumVertices));
+ 
+     VkDrawIndexedIndirectCommand draw = {};
+     draw.indexCount = indexCount;
+@@ -3246,7 +3251,8 @@
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
+ 
+-    PrepareDraw(PrimitiveType, false, false);
++    PrepareDraw(PrimitiveType, false, false,
++      IsRestartIndexUnused(static_cast<D3D9Format>(IndexDataFormat), MinVertexIndex, NumVertices));
+ 
+     uint32_t vertexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
+ 
+@@ -7362,7 +7368,7 @@
+   }
+ 
+ 
+-  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBO) {
++  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBO, bool Restart) {
+     // Need to update texture masks for FFPS early so that we properly track hazards
+     if (unlikely(!UseProgrammablePS()) && m_dirty.test(D3D9DeviceDirtyFlag::FFPixelShader))
+       UpdateFixedFunctionPS();
+@@ -7545,7 +7551,7 @@
+                     D3D9DeviceDirtyFlag::PushDataFfps))
+       UpdatePushData();
+ 
+-    ApplyPrimitiveType(PrimitiveType);
++    ApplyPrimitiveType(PrimitiveType, Restart);
+   }
+ 
+ 
+@@ -8505,18 +8511,20 @@
+   }
+ 
+ 
+-  void D3D9DeviceEx::ApplyPrimitiveType(D3DPRIMITIVETYPE PrimType) {
++  void D3D9DeviceEx::ApplyPrimitiveType(D3DPRIMITIVETYPE PrimType, bool Restart) {
+     // Special handling for ProcessVertices
+     if (unlikely(PrimType == D3DPT_FORCE_DWORD))
+       PrimType = D3DPT_POINTLIST;
+ 
+-    if (m_iaState.primitiveType != PrimType) {
++    if (m_iaState.primitiveType != PrimType || m_iaState.primitiveRestart != Restart) {
+       m_iaState.primitiveType = PrimType;
++      m_iaState.primitiveRestart = Restart;
+ 
+       EmitCs([
+-        cPrimType = PrimType
++        cPrimType = PrimType,
++        cRestart  = Restart
+       ] (DxvkContext* ctx) {
+-        auto iaState = DecodeInputAssemblyState(cPrimType);
++        auto iaState = DecodeInputAssemblyState(cPrimType, cRestart);
+         ctx->setInputAssemblyState(iaState);
+       });
+     }
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -1024,7 +1024,7 @@
+ 
+     uint32_t GetInstanceCount() const;
+ 
+-    void PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBOs);
++    void PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBOs, bool Restart = true);
+ 
+     void EnsureSamplerLimit();
+ 
+@@ -1437,7 +1437,7 @@
+ 
+     void UpdateFixedFunctionPS();
+ 
+-    void ApplyPrimitiveType(D3DPRIMITIVETYPE PrimType);
++    void ApplyPrimitiveType(D3DPRIMITIVETYPE PrimType, bool Restart);
+ 
+     bool UseProgrammableVS();
+ 
+--- a/src/d3d9/d3d9_state.h
++++ b/src/d3d9/d3d9_state.h
+@@ -714,6 +714,7 @@
+ 
+   struct D3D9InputAssemblyState {
+     D3DPRIMITIVETYPE primitiveType = D3DPRIMITIVETYPE(0);
++    bool     primitiveRestart = false;
+     uint32_t streamsInstanced = 0;
+     uint32_t streamsUsed      = 0;
+   };
+--- a/src/d3d9/d3d9_util.cpp
++++ b/src/d3d9/d3d9_util.cpp
+@@ -136,7 +136,7 @@
+   }
+ 
+ 
+-  DxvkInputAssemblyState DecodeInputAssemblyState(D3DPRIMITIVETYPE type) {
++  DxvkInputAssemblyState DecodeInputAssemblyState(D3DPRIMITIVETYPE type, bool restart) {
+     switch (type) {
+       default:
+       case D3DPT_TRIANGLELIST:
+@@ -149,13 +149,13 @@
+         return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false);
+ 
+       case D3DPT_LINESTRIP:
+-        return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, false);
++        return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, restart);
+ 
+       case D3DPT_TRIANGLESTRIP:
+-        return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, false);
++        return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, restart);
+ 
+       case D3DPT_TRIANGLEFAN:
+-        return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, false);
++        return DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, restart);
+     }
+   }
+ 
+--- a/src/d3d9/d3d9_util.h
++++ b/src/d3d9/d3d9_util.h
+@@ -159,8 +159,29 @@
+ 
+   uint32_t GetVertexCount(D3DPRIMITIVETYPE type, UINT count);
+ 
+-  DxvkInputAssemblyState DecodeInputAssemblyState(D3DPRIMITIVETYPE type);
++  DxvkInputAssemblyState DecodeInputAssemblyState(D3DPRIMITIVETYPE type, bool restart);
+ 
++  /**
++   * \brief Checks whether a draw's indices can hold the restart value
++   *
++   * Direct3D 9 has no restart index, and a strip is drawn with restart
++   * off. A driver that cannot turn it off for a strip has to rewrite the
++   * indices of every such draw first. Every index of a draw lies in the
++   * range of vertices the application names, so a 16-bit index is 0xFFFF
++   * only if that range reaches it, and a 32-bit index never is its
++   * restart value. For all other draws restart can be said to be on,
++   * which changes nothing that is drawn.
++   *
++   * \param [in] indexFormat Index format
++   * \param [in] minVertexIndex Lowest vertex the draw uses
++   * \param [in] numVertices Number of vertices the draw uses
++   * \returns \c true if no index can be the restart value
++   */
++  inline bool IsRestartIndexUnused(D3D9Format indexFormat, UINT minVertexIndex, UINT numVertices) {
++    return indexFormat != D3D9Format::INDEX16
++        || uint64_t(minVertexIndex) + uint64_t(numVertices) <= 0xFFFFu;
++  }
++
+   VkBlendFactor DecodeBlendFactor(D3DBLEND BlendFactor, bool IsAlpha);
+ 
+   VkBlendOp DecodeBlendOp(D3DBLENDOP BlendOp);

@@ -1,0 +1,25 @@
+ARM64EC: Say so when FEX's own code faults.
+
+An exception in FEX's own code that none of its handlers takes goes to the
+program as if the program had caused it. FEXCore is built without exception
+support, so a lock it held at that point is never released, and the program
+hangs later, somewhere else, with no trace of the cause. One line in the log
+names the place: the offsets are those of the module, for llvm-symbolizer.
+The log is off by default (FEX_SILENTLOG=0 turns it on).
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -945,6 +945,13 @@
+   }
+ 
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
++    const auto ModuleBase = reinterpret_cast<uint64_t>(&__ImageBase);
++    if (NativeContext->Pc >= ModuleBase && NativeContext->Pc < ModuleBase + RtlImageNtHeader(reinterpret_cast<HMODULE>(&__ImageBase))->OptionalHeader.SizeOfImage) {
++      // The program is about to be told of a fault in FEX's own code, and any lock FEX holds here stays locked.
++      LogMan::Msg::EFmt("Exception {:X} in FEX itself at +{:X}, address {:X}, called from +{:X}, guest rip {:X}", Exception->ExceptionCode,
++                        NativeContext->Pc - ModuleBase, Exception->NumberParameters > 1 ? Exception->ExceptionInformation[1] : 0,
++                        NativeContext->Lr - ModuleBase, Thread->CurrentFrame->State.rip);
++    }
+     LogMan::Msg::DFmt("Passing through exception");
+     return false;
+   }

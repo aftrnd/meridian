@@ -1,0 +1,38 @@
+kernelbase: When a write to another process is refused, look at the page again.
+
+The emulator makes a page read-only once it has translated code from it, so that
+it notices when the program changes that code. WriteProcessMemory() asks what
+the page allows and then writes, and when the other program ran something from
+the page in between, the write was refused: 2 in 1,000 for a loader that patches
+a library while the program runs one of its functions every 20 ms (test/reach.c).
+Windows never refuses that one.
+
+Now it asks again, finds the page read-only and makes it writable for the write,
+as it does with every page of code (Dec 20 2026).
+
+--- a/dlls/kernelbase/memory.c	2026-12-20 02:33:08
++++ b/dlls/kernelbase/memory.c	2026-12-20 02:33:01
+@@ -625,7 +625,9 @@
+     void *base_addr;
+     SIZE_T region_size;
+     NTSTATUS status, status2;
++    int tries = 3;
+ 
++again:
+     if (!VirtualQueryEx( process, addr, &info, sizeof(info) ))
+     {
+         close_cross_process_connection( list );
+@@ -680,6 +682,13 @@
+         break;
+     }
+ 
++    /* an emulator takes write access away from pages that it has just translated code from */
++    if (status == STATUS_ACCESS_DENIED && --tries)
++    {
++        prot = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE;
++        goto again;
++    }
++
+     close_cross_process_connection( list );
+     return set_ntstatus( status );
+ }

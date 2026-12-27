@@ -1,0 +1,28 @@
+A controller that is plugged in again at once is there again.
+
+Wine's driver takes a controller off its list when it is unplugged, and again
+when Wine's device manager has let go of it. A list entry that was taken off
+still points at its old neighbours, so if another controller has been put
+between them by then, the second time takes that one off: it is known to the
+driver, and no program ever sees it, until it is unplugged and plugged in once
+more. Plugged in again within about 2 ms, a controller was lost every time (the
+released engine loses it too). By hand that takes longer, but a controller can
+leave and come back in one go, as when it changes from Bluetooth to its cable.
+
+Wine's main branch has the same fault on Dec 22 2026. test/controller.c's way
+"plug" does it.
+
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -438,8 +438,11 @@
+ {
+     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
+ 
++    /* A device is unlinked when it is unplugged, and again when it is removed. By
++     * then another one can be where it was in the list. */
+     RtlEnterCriticalSection(&device_list_cs);
+     list_remove(&ext->entry);
++    list_init(&ext->entry);
+     RtlLeaveCriticalSection(&device_list_cs);
+ }
+ 

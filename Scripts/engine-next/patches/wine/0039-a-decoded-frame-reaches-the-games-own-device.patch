@@ -1,0 +1,36 @@
+A decoded frame is handed over at once when its texture is shared.
+
+Unity plays a video with two Direct3D 11 devices: Media Foundation writes the
+frames into shared textures on one, and the game opens them on its own. Another
+device sees only what was flushed, and Direct3D asks the writing side for that
+flush. mfplat copied each frame into its texture and left it there: nothing else
+flushes that device, so a frame went out when a later one needed the room. Of a
+clip's 60 frames the game's device saw 2 black and 58 an older one. The same
+happens in the released engine; there it was a game's intro that stayed black.
+
+The copy into a shared texture is flushed now: 60 of 60 right, in 64-bit and in
+32-bit programs (Dec 22 2026). That the other device's read then waits for the
+copy is DXMT's part.
+
+--- a/dlls/mfplat/buffer.c
++++ b/dlls/mfplat/buffer.c
+@@ -1041,6 +1041,7 @@
+ static void dxgi_surface_buffer_unmap(struct buffer *buffer, MF2DBuffer_LockFlags flags)
+ {
+     ID3D11DeviceContext *immediate_context;
++    D3D11_TEXTURE2D_DESC desc;
+     ID3D11Device *device;
+ 
+     ID3D11Texture2D_GetDevice(buffer->dxgi_surface.texture, &device);
+@@ -1052,6 +1053,11 @@
+     {
+         ID3D11DeviceContext_CopySubresourceRegion(immediate_context, (ID3D11Resource *)buffer->dxgi_surface.texture,
+                 buffer->dxgi_surface.sub_resource_idx, 0, 0, 0, (ID3D11Resource *)buffer->dxgi_surface.rb_texture, 0, NULL);
++
++        /* Another device sees only what was flushed, and nothing else flushes this one. */
++        ID3D11Texture2D_GetDesc(buffer->dxgi_surface.texture, &desc);
++        if (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
++            ID3D11DeviceContext_Flush(immediate_context);
+     }
+ 
+     ID3D11DeviceContext_Release(immediate_context);

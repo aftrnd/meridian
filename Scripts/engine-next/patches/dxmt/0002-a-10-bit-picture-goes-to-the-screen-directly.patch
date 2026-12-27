@@ -1,0 +1,41 @@
+presenter: A 10-bit picture goes to the screen directly.
+
+Most Unreal Engine games draw into an R10G10B10A2 back buffer, and DXMT gave
+the window's layer the same format, RGB10A2Unorm, which macOS never shows
+directly: it composites the layer every frame (Apple's Metal HUD says
+"Composited"), a copy and a wait more each frame. BGR10A2Unorm, the same ten
+bits in the other order, is shown directly ("Direct"). DXMT's present pass
+draws the back buffer into the layer's texture, so the layer may have the
+other order and nothing else changes.
+
+Found by Alloy (github.com/FlakeIdea/alloy, patches/dxmt-main/0012), which
+saw Hello Neighbor go from Composited to Direct (Dec 16 2026). Written here
+for DXMT v0.81. dxgi.directTenBitLayer = False keeps the old layer, to
+compare the two. In this engine the Metal HUD showed Direct for a 10-bit
+window in full screen with it (test/fullscreen.c, Dec 18 2026); the same
+window with it off is not yet looked at.
+
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -3,6 +3,7 @@
+ #include "Metal.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "config/config.hpp"
+ #include "util_likely.hpp"
+ 
+ 
+@@ -44,6 +45,13 @@
+   should_invalidated |= sample_count_ != sample_count;
+   sample_count_ = sample_count;
+   layer_props_.pixel_format = Forget_sRGB(format);
++  // macOS composites an RGB10A2Unorm layer every frame and shows a
++  // BGR10A2Unorm one directly: the same ten bits, the other order. The present
++  // pass draws the back buffer into the layer, so the layer may differ.
++  // dxgi.directTenBitLayer = False keeps the old layer, to compare the two.
++  static const bool direct_ten_bit = Config::getInstance().getOption<bool>("dxgi.directTenBitLayer", true);
++  if (direct_ten_bit && layer_props_.pixel_format == WMTPixelFormatRGB10A2Unorm)
++    layer_props_.pixel_format = WMTPixelFormatBGR10A2Unorm;
+   layer_props_.drawable_height = height;
+   layer_props_.drawable_width = width;
+   colorspace_ = colorspace;

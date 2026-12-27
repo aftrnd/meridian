@@ -1,0 +1,128 @@
+kk: Count the draws that end their render pass, by cause, into the recording of frames.
+
+A draw whose geometry has to be made by a compute pass first (kk_draw: "Make
+sure we have interrupted the render pass") ends the Metal render pass it is in.
+A game that has such a draw a thousand times a frame loads and stores its whole
+picture a thousand times, and the frame recording showed only that: as many
+render passes as draws (Fallout: New Vegas, Dec 21 2026). The line of a commit
+(G, patch 0005) now ends with six more numbers, the draws in it that ended
+their pass: for indices of a width or restart setting Metal does not draw as
+they are, for a triangle fan, for a read past the index buffer, for a restart
+value of the application's own, for flat shading by the last vertex, and for
+adjacency, tessellation or a geometry shader.
+
+Read by run-strips.sh; presents.py reads lines with and without them.
+
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -24,12 +24,24 @@
+ 
+ /* The same recording counts what goes into each commit: render passes, draws,
+  * compute passes and what those do (dispatches and copies), and writes a line
+- * for the commit when the GPU has done it. */
++ * for the commit when the GPU has done it. A draw whose geometry has to be
++ * made by a compute pass first ends the render pass it is in, so each such
++ * draw is counted too, by what made it necessary: indices of a width or with
++ * a restart setting Metal does not draw as they are, a triangle fan, a read
++ * past the index buffer that has to be made safe, a restart value of the
++ * application's own, flat shading by the last vertex, and adjacency,
++ * tessellation or a geometry shader. */
+ enum mtl_log_count {
+    MTL_LOG_RENDER_PASS,
+    MTL_LOG_DRAW,
+    MTL_LOG_COMPUTE_PASS,
+    MTL_LOG_COMPUTE_WORK,
++   MTL_LOG_CUT_INDEX_WIDTH,
++   MTL_LOG_CUT_FAN,
++   MTL_LOG_CUT_OVERREAD,
++   MTL_LOG_CUT_RESTART_VALUE,
++   MTL_LOG_CUT_FLAT_SHADING,
++   MTL_LOG_CUT_STAGES,
+    MTL_LOG_COUNTS,
+ };
+ struct mtl_log_counts {
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -26,7 +26,8 @@
+  * inside it): when, in ns of the uptime clock, how long it took, the thread,
+  * and whether it succeeded. And a line for each commit (G): when the GPU began
+  * it, how long it worked on it, the thread, the render passes, draws, compute
+- * passes and dispatches and copies in it, and when it was committed. Wine's
++ * passes and dispatches and copies in it, when it was committed, and the draws
++ * that ended their render pass, by cause (mtl_compiler.h). Wine's
+  * recorder of acquires and presents makes the file and sets the variable, so a
+  * frame that took long can be laid next to what was compiled in it and to what
+  * the GPU had to do for it. */
+@@ -88,18 +89,22 @@
+ mtl_compile_log_commit(uint64_t committed, double gpu_start, double gpu_end,
+                        struct mtl_log_counts counts)
+ {
+-   char line[160];
++   char line[256];
+    uint64_t thread;
+ 
+    if (compile_log_fd == -1)
+       return;
+    pthread_threadid_np(NULL, &thread);
+-   int len = snprintf(line, sizeof(line), "G\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%u\t%llu\n",
++   int len = snprintf(line, sizeof(line),
++                      "G\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%u\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\n",
+                       (unsigned long long)(gpu_start * 1e9),
+                       (unsigned long long)((gpu_end - gpu_start) * 1e9),
+                       (unsigned long long)thread, counts.of[MTL_LOG_RENDER_PASS],
+                       counts.of[MTL_LOG_DRAW], counts.of[MTL_LOG_COMPUTE_PASS],
+-                      counts.of[MTL_LOG_COMPUTE_WORK], (unsigned long long)committed);
++                      counts.of[MTL_LOG_COMPUTE_WORK], (unsigned long long)committed,
++                      counts.of[MTL_LOG_CUT_INDEX_WIDTH], counts.of[MTL_LOG_CUT_FAN],
++                      counts.of[MTL_LOG_CUT_OVERREAD], counts.of[MTL_LOG_CUT_RESTART_VALUE],
++                      counts.of[MTL_LOG_CUT_FLAT_SHADING], counts.of[MTL_LOG_CUT_STAGES]);
+    if (write(compile_log_fd, line, len) == -1)
+       compile_log_fd = -1;
+ }
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2058,16 +2058,28 @@
+    bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+    if (tess || geom)
+       return false;
++
++   /* Each cause is counted for a recording of frames: such a draw ends the
++    * render pass it is in. */
++   enum mtl_log_count cause;
+ 
+    /* Metal does not support triangle fans */
+    if (data->prim == MESA_PRIM_TRIANGLE_FAN)
+-      return true;
+-
++      cause = MTL_LOG_CUT_FAN;
+    /* Check for remaining unroll conditions */
+-   return requires_unroll_index_promotion(data) ||
+-          requires_unroll_robustness(cmd, data) ||
+-          requires_unroll_restart(cmd, data) ||
+-          requires_unroll_flatshade(cmd, data);
++   else if (requires_unroll_index_promotion(data))
++      cause = MTL_LOG_CUT_INDEX_WIDTH;
++   else if (requires_unroll_robustness(cmd, data))
++      cause = MTL_LOG_CUT_OVERREAD;
++   else if (requires_unroll_restart(cmd, data))
++      cause = MTL_LOG_CUT_RESTART_VALUE;
++   else if (requires_unroll_flatshade(cmd, data))
++      cause = MTL_LOG_CUT_FLAT_SHADING;
++   else
++      return false;
++
++   mtl_compile_log_count(cause);
++   return true;
+ }
+ 
+ static uint64_t
+@@ -2464,6 +2476,9 @@
+    bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+ 
+    bool draw_requires_unroll = requires_unroll(cmd, data);
++   if (!draw_requires_unroll &&
++       (mesa_prim_has_adjacency(data->prim) || tess || geom))
++      mtl_compile_log_count(MTL_LOG_CUT_STAGES);
+    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+        geom) {
+       /* Do a barrier here because the vertex shader is now executed as a

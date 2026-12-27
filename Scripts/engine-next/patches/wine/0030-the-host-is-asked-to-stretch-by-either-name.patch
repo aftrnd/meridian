@@ -1,0 +1,104 @@
+win32u: Ask the host to stretch a swapchain, by either name of the extension.
+
+A swapchain has the size the Windows program sees, and its window can have
+another on the host: in full screen below the screen's size, where the display
+mode is emulated, and for a program that is not DPI aware. The host then
+answers every present with VK_SUBOPTIMAL_KHR unless the swapchain was made with
+VkSwapchainPresentScalingCreateInfoKHR, which is why win32u chains one. Three
+things kept it from doing so:
+
+- The instance was to get VK_EXT_surface_maintenance1 whenever the program can
+  make win32 surfaces, but that was tested after has_VK_KHR_win32_surface is
+  cleared, so it never held. It is tested before now, and
+  VK_KHR_get_surface_capabilities2, which the extension needs, comes with it.
+- Only the EXT names were looked for on the instance and the device, and then
+  the KHR name on the physical device. DXVK 3.2 enables the KHR names, so
+  nothing matched. Either name will do now, and what the device has enabled
+  decides.
+- The scaling structure replaced what the program had chained to the
+  swapchain's create info: for DXVK the view formats that its
+  VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR needs, and its present modes. It
+  goes in front of the chain now, and stays out when the program asks for a
+  scaling of its own.
+
+With a Metal surface that can stretch (Mesa patch 0004), a Direct3D 9 test
+program in full screen at 2560x1440 on a 5120x2880 screen, VSync on at 60 Hz:
+28.5 frames a second before, the swapchain made again for each of them, and
+60.3 after, never made again. Portal 2 and Fallout: New Vegas, in full screen
+at 2560x1440 and 1280x720, had made theirs again 17 to 20 times a second
+(Dec 21 2026).
+
+--- a/dlls/win32u/vulkan.c	2026-12-21 16:49:43
++++ b/dlls/win32u/vulkan.c	2026-12-21 16:49:43
+@@ -433,6 +433,14 @@
+     {
+         FIXME( "Loading explicit layers is not supported!\n" );
+         return VK_ERROR_LAYER_NOT_PRESENT;
++    }
++
++    /* win32u uses VkSwapchainPresentScalingCreateInfoKHR if available, by either name of its extensions. */
++    if (instance->obj.extensions.has_VK_KHR_win32_surface)
++    {
++        instance->obj.extensions.has_VK_KHR_get_surface_capabilities2 |= vulkan_funcs.host_extensions.has_VK_KHR_get_surface_capabilities2;
++        instance->obj.extensions.has_VK_KHR_surface_maintenance1 |= vulkan_funcs.host_extensions.has_VK_KHR_surface_maintenance1;
++        instance->obj.extensions.has_VK_EXT_surface_maintenance1 |= vulkan_funcs.host_extensions.has_VK_EXT_surface_maintenance1;
+     }
+ 
+     driver_funcs->p_map_instance_extensions( &instance->obj.extensions );
+@@ -444,8 +452,6 @@
+         pthread_rwlock_init( &instance->objects_lock, NULL );
+     }
+ 
+-    if (instance->obj.extensions.has_VK_KHR_win32_surface && vulkan_funcs.host_extensions.has_VK_EXT_surface_maintenance1)
+-        instance->obj.extensions.has_VK_EXT_surface_maintenance1 = 1;
+     if (vulkan_funcs.host_extensions.has_VK_KHR_get_physical_device_properties2)
+         instance->obj.extensions.has_VK_KHR_get_physical_device_properties2 = 1;
+     if (use_external_memory())
+@@ -717,10 +723,11 @@
+         device->extensions.has_VK_EXT_external_memory_host = 1;
+     }
+ 
+-    /* win32u uses VkSwapchainPresentScalingCreateInfoEXT if available. */
+-    if (device->extensions.has_VK_KHR_swapchain && instance->extensions.has_VK_EXT_surface_maintenance1 &&
+-        physical_device->extensions.has_VK_EXT_swapchain_maintenance1)
+-        device->extensions.has_VK_EXT_swapchain_maintenance1 = 1;
++    /* win32u uses VkSwapchainPresentScalingCreateInfoKHR if available. */
++    if (device->extensions.has_VK_KHR_swapchain && instance->extensions.has_VK_KHR_surface_maintenance1)
++        device->extensions.has_VK_KHR_swapchain_maintenance1 |= physical_device->extensions.has_VK_KHR_swapchain_maintenance1;
++    if (device->extensions.has_VK_KHR_swapchain && instance->extensions.has_VK_EXT_surface_maintenance1)
++        device->extensions.has_VK_EXT_swapchain_maintenance1 |= physical_device->extensions.has_VK_EXT_swapchain_maintenance1;
+ 
+     if (!(extensions = mem_alloc( pool, sizeof(device->extensions) * 8 * sizeof(*extensions) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+ #define USE_VK_EXT(x) if (device->extensions.has_ ## x) extensions[count++] = #x;
+@@ -1910,7 +1917,7 @@
+ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
+                                              const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
+ {
+-    VkSwapchainPresentScalingCreateInfoEXT scaling = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT};
++    VkSwapchainPresentScalingCreateInfoKHR scaling = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR};
+     struct swapchain *swapchain, *old_swapchain = swapchain_from_handle( create_info->oldSwapchain );
+     struct surface *surface = surface_from_handle( create_info->surface );
+     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+@@ -1944,15 +1951,17 @@
+         create_info_host.imageColorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+ 
+     /* If the swapchain image size is not equal to the presentation size (e.g. because of DPI virtualization or
+-     * display mode change emulation), MoltenVK's vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR.
+-     * Create the swapchain with VkSwapchainPresentScalingCreateInfoEXT to avoid this.
++     * display mode change emulation), the host's vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR.
++     * Create the swapchain with VkSwapchainPresentScalingCreateInfoKHR to avoid this, ahead of
++     * what the client chained, unless the client asks for a scaling of its own.
+      */
+     if (get_surface_rect( surface->hwnd, &client_rect, TRUE ) &&
+         !extents_equals( &create_info_host.imageExtent, &client_rect ) &&
+-        instance->extensions.has_VK_EXT_surface_maintenance1 &&
+-        physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
++        (device->extensions.has_VK_KHR_swapchain_maintenance1 || device->extensions.has_VK_EXT_swapchain_maintenance1) &&
++        !find_next_struct( create_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR ))
+     {
+-        scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
++        scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_KHR;
++        scaling.pNext = create_info_host.pNext;
+         create_info_host.pNext = &scaling;
+     }
+ 

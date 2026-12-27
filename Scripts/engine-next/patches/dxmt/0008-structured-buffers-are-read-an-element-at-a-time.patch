@@ -1,0 +1,160 @@
+dxmt: Structured buffers are read and written an element at a time.
+
+An instruction that reads up to four numbers from one element of a structured
+buffer became as many separate reads, each with its own check against the end
+of the buffer. Now the numbers from the first one wanted to the last are one
+read behind one check, and so are the numbers of a write. Coherent and shared
+memory are still read and written one number at a time.
+
+The check is on the number of the element now, as Direct3D has it. It was on
+the address the element works out to, which is kept in 32 bits: element
+0x80000000 of a buffer of 32-byte elements came out as element 0, so a read
+past the end returned it and a write past the end changed it. Direct3D returns
+0 and writes nothing. run-shaders.sh has 18 such cases, and all failed before.
+
+When the shader works out the offset inside an element, or the offset is past
+its end, a second check keeps the access inside the view. Direct3D leaves open
+what is read there.
+
+GPU instructions of Far Far West's 1,052 shaders on top of patch 0007, counted
+by Metal (an M5 Ultra, Dec 19 2026): vertex -4.5%, pixel -2.4%, compute -0.6%,
+and a third fewer memory reads in vertex and pixel shaders.
+
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2288,23 +2288,34 @@
+   mask_t Mask = GetMask(load.dst);
+   bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
+ 
+-  auto IndexStruct =
+-      ir.CreateMul(ir.getInt32(Buf->StructureStride >> 2), LoadOperand(load.src_address, kMaskComponentX));
+-  auto Index = ir.CreateAdd(IndexStruct, ir.CreateLShr(LoadOperand(load.src_byte_offset, kMaskComponentX), 2));
++  auto Element = LoadOperand(load.src_address, kMaskComponentX);
++  auto ByteOffset = LoadOperand(load.src_byte_offset, kMaskComponentX);
+ 
+   if (auto Comp = ComponentFromScalarMask(Mask, Buf->Swizzle); Comp >= 0) {
+-    auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(Comp)));
++    auto Ptr = CreateStructuredPointer(Buf.value(), Element, ByteOffset, Comp, 1);
+     auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+                                         : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+     return StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
+   }
+ 
++  mask_t AccessMask = MemoryAccessMask(Mask, Buf->Swizzle);
+   llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
+-  for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, Buf->Swizzle))) {
+-    auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(DstComp)));
+-    auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+-                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+-    ValueVec = ir.CreateInsertElement(ValueVec, ValueInt, DstComp);
++  if (Buf->GlobalCoherent || Volatile) {
++    for (auto [DstComp, _] : EnumerateComponents(AccessMask)) {
++      auto Ptr = CreateStructuredPointer(Buf.value(), Element, ByteOffset, DstComp, 1);
++      auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
++                                          : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
++      ValueVec = ir.CreateInsertElement(ValueVec, ValueInt, DstComp);
++    }
++  } else {
++    // everything from the first number wanted to the last, at once
++    int FirstComp = __builtin_ctz(AccessMask), Count = 32 - __builtin_clz(AccessMask) - FirstComp;
++    auto Ptr = CreateStructuredPointer(Buf.value(), Element, ByteOffset, FirstComp, Count);
++    auto Loaded = ir.CreateAlignedLoad(air.getIntTy(Count), Ptr, llvm::Align(4));
++    int Comps[4];
++    for (int Comp = 0; Comp < 4; Comp++)
++      Comps[Comp] = Comp >= FirstComp && Comp < FirstComp + Count ? Comp - FirstComp : -1;
++    ValueVec = ir.CreateShuffleVector(Loaded, Comps);
+   }
+   StoreOperand(load.dst, MaskSwizzle(ValueVec, Mask, Buf->Swizzle));
+ }
+@@ -2360,14 +2371,19 @@
+ 
+   bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
+ 
+-  auto IndexStruct =
+-      ir.CreateMul(ir.getInt32(Buf->StructureStride >> 2), LoadOperand(store.dst_address, kMaskComponentX));
+-  auto Index = ir.CreateAdd(IndexStruct, ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2));
++  auto Element = LoadOperand(store.dst_address, kMaskComponentX);
++  auto ByteOffset = LoadOperand(store.dst_byte_offset, kMaskComponentX);
+ 
+   auto Value = LoadOperand(store.src, Buf->Mask);
+ 
++  if (Buf->Mask != 0b1 && !Buf->GlobalCoherent && !Volatile) {
++    auto Ptr = CreateStructuredPointer(Buf.value(), Element, ByteOffset, 0, __builtin_popcount(Buf->Mask));
++    ir.CreateAlignedStore(Value, Ptr, llvm::Align(4));
++    return;
++  }
++
+   for (auto [DstComp, _] : EnumerateComponents(Buf->Mask)) {
+-    auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(DstComp)));
++    auto Ptr = CreateStructuredPointer(Buf.value(), Element, ByteOffset, DstComp, 1);
+     if (Buf->GlobalCoherent)
+       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
+     else
+@@ -2929,6 +2945,42 @@
+   return ir.CreateSelect(
+       ir.CreateICmpULT(Index, ir.CreateLShr(ByteLength, 2)), Addr, llvm::Constant::getNullValue(Addr->getType())
+   );
++}
++
++/**
++An element of a structured buffer is in the view or it isn't, so one check does for all the numbers an instruction reads
++from it or writes to it. The check is on the element's own number: its address can wrap around and end up in the view.
++Only an offset worked out by the shader needs a second one. What it finds past the element's end is undefined in
++Direct3D, but it must not lead out of the view.
++*/
++template <typename ResourceHandle>
++llvm::Value *
++Converter::CreateStructuredPointer(
++    const ResourceHandle &Buffer, llvm::Value *Element, llvm::Value *ByteOffset, uint32_t FirstComp, uint32_t Count
++) {
++  using namespace llvm::air;
++
++  auto Index = ir.CreateAdd(
++      ir.CreateAdd(ir.CreateMul(ir.getInt32(Buffer.StructureStride >> 2), Element), ir.CreateLShr(ByteOffset, 2)),
++      ir.getInt32(FirstComp)
++  );
++  auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {Index});
++
++  if (Buffer.Metadata) {
++    auto ByteLength = DecodeRawBufferByteLength(Buffer.Metadata);
++    auto InView = ir.CreateICmpULT(Element, ir.CreateUDiv(ByteLength, ir.getInt32(Buffer.StructureStride)));
++    auto KnownOffset = llvm::dyn_cast<llvm::ConstantInt>(ByteOffset);
++    if (!KnownOffset || KnownOffset->getZExtValue() + (FirstComp + Count) * 4 > Buffer.StructureStride) {
++      auto Others = ir.getInt32(Count - 1);
++      auto Length = air.CreateIntBinOp(AIRBuilder::max, ir.CreateLShr(ByteLength, 2), Others);
++      InView = ir.CreateAnd(InView, ir.CreateICmpULT(Index, ir.CreateSub(Length, Others)));
++    }
++    Ptr = ir.CreateSelect(InView, Ptr, llvm::Constant::getNullValue(Ptr->getType()));
++  }
++
++  if (Count == 1)
++    return Ptr;
++  return ir.CreateBitCast(Ptr, air.getIntTy(Count)->getPointerTo(Ptr->getType()->getPointerAddressSpace()));
+ }
+ 
+ std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -501,6 +501,11 @@
+ 
+   llvm::Value * CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm::Value* Index);
+ 
++  template <typename ResourceHandle>
++  llvm::Value *CreateStructuredPointer(
++      const ResourceHandle &Buffer, llvm::Value *Element, llvm::Value *ByteOffset, uint32_t FirstComp, uint32_t Count
++  );
++
+   [[nodiscard]]
+   std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
+ 
+--- a/src/dxmt/dxmt_shader_cache.hpp
++++ b/src/dxmt/dxmt_shader_cache.hpp
+@@ -7,7 +7,7 @@
+ 
+ /// Meridian's own changes to the translator count in the last two digits, so that its shaders never share a table with
+ /// those of another build
+-constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION * 100 + 1;
++constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION * 100 + 2;
+ 
+ class ShaderCache {
+ public:

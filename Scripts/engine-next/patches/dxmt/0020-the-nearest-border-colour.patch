@@ -1,0 +1,46 @@
+dxmt: A border colour Metal doesn't have is drawn as the nearest one it has.
+
+Metal has three border colours: transparent black, black and white. Every other one
+became white, so what lies beside a shadow map could be lit where the game had asked
+for the opposite: (-3.4e38, 0, 0, 0) and (0.5, 0.5, 0.5, 0) are "nothing there".
+
+Red decides now, because the usual texture with a border, a shadow map, has nothing
+else; where red is halfway, alpha and then the brightness do. The log names what was
+asked for and what it got.
+
+The order is Alloy's (its 0019 for DXMT, LGPL-2.1 or later).
+Test: run-loose.sh borders.
+
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -759,20 +759,16 @@
+   if ((desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER ||
+        desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
+        desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER)) {
+-    if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
+-        desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 0.0f) {
+-      info.border_color = WMTSamplerBorderColorTransparentBlack;
+-    } else if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
+-               desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 1.0f) {
+-      info.border_color = WMTSamplerBorderColorOpaqueBlack;
+-    } else if (desc.BorderColor[0] == 1.0f && desc.BorderColor[1] == 1.0f &&
+-               desc.BorderColor[2] == 1.0f && desc.BorderColor[3] == 1.0f) {
+-      info.border_color = WMTSamplerBorderColorOpaqueWhite;
+-    } else {
+-      WARN("CreateSamplerState: Unsupported border color (",
+-           desc.BorderColor[0], ", ", desc.BorderColor[1], ", ",
+-           desc.BorderColor[2], ", ", desc.BorderColor[3], ")");
+-    }
++    // Metal has three, so it is the nearest of them. Red decides: a shadow map, the
++    // usual texture with a border, has nothing else. Where red is halfway, alpha and
++    // then the brightness do.
++    const auto &[r, g, b, a] = desc.BorderColor;
++    bool white = r == 0.5f ? a >= 0.5f && g + b >= 1.0f : !(r < 0.5f);
++    if (!white)
++      info.border_color = a < 0.5f ? WMTSamplerBorderColorTransparentBlack : WMTSamplerBorderColorOpaqueBlack;
++    if (r != g || g != b || (r != 0.0f && r != 1.0f) || (a != 1.0f && (a != 0.0f || white)))
++      WARN("CreateSamplerState: border color (", r, ", ", g, ", ", b, ", ", a, ") drawn as ",
++           white ? "white" : a < 0.5f ? "transparent" : "black");
+   }
+ 
+   info.support_argument_buffers = true;

@@ -1,0 +1,39 @@
+The list of filters closes the keys it opens.
+
+When a program plays a file through DirectShow, quartz goes through the filters
+that are registered, to find the ones the file needs. For every list devenum
+opened the registry key it clears first, and its enumerator the key of each
+filter, to see that it is there. Neither was ever closed: each file that was
+opened left 126 handles behind for as long as the program ran, and a game that
+plays its music this way (Fallout New Vegas) opens a file for each song. The
+keys are closed right away now, and 40 files leave nothing behind (Dec 22 2026).
+Wine's main branch has the same fault on that day.
+
+--- a/dlls/devenum/createdevenum.c
++++ b/dlls/devenum/createdevenum.c
+@@ -781,6 +781,7 @@
+     {
+         StringFromGUID2(class, guidstr, ARRAY_SIZE(guidstr));
+         RegDeleteTreeW(key, guidstr);
++        RegCloseKey(key);
+     }
+ 
+     if (IsEqualGUID(class, &CLSID_LegacyAmFilterCategory))
+--- a/dlls/devenum/mediacatenum.c
++++ b/dlls/devenum/mediacatenum.c
+@@ -933,6 +933,7 @@
+             This->sw_index++;
+             if ((res = RegOpenKeyExW(This->sw_key, buffer, 0, KEY_QUERY_VALUE, &hkey)))
+                 break;
++            RegCloseKey(hkey);
+ 
+             moniker = filter_moniker_create(&This->class, buffer);
+         }
+@@ -943,6 +944,7 @@
+ 
+             if ((res = RegOpenKeyExW(This->cm_key, buffer, 0, KEY_QUERY_VALUE, &hkey)))
+                 break;
++            RegCloseKey(hkey);
+ 
+             moniker = codec_moniker_create(&This->class, buffer);
+         }

@@ -1,0 +1,171 @@
+A video's colours are converted with the matrix it was made with.
+
+Video is stored as brightness and two colour differences, and two matrices are
+in use to make them: BT.601 (older, small pictures) and BT.709 (HD). A video
+says which one it used. winegstreamer read that and dropped it, and msvproc and
+colorcnv, which turn video into RGB for the game, never told swscale, whose own
+choice is BT.601. So every HD video in a game had its colours a little off: a
+clip's green (0, 255, 128) came out as (21, 255, 134).
+
+The matrix now goes along: in wg_format, in the media type as MF_MT_YUV_MATRIX,
+which mfreadwrite and mf already hand on, and from there into swscale. When a
+video says nothing, GStreamer fills it in by the picture's height, as other
+players do. The range of the values was right and is left as it was. When only
+one side of a conversion names its matrix, the other side is taken to have the
+same one: a program that has HD video laid out in another way, and says what it
+is only at the start, gets its values back unchanged.
+
+A clip of 60 frames in 60 colours, through the source reader and through a media
+session, in a 64-bit and in a 32-bit program: 60 right in each, 0 to 14 before.
+The same frame from NV12 to I420, with the matrix named at the start only: the
+same values, by both converters (Dec 22 2026).
+
+--- a/dlls/colorcnv/color_converter.c
++++ b/dlls/colorcnv/color_converter.c
+@@ -565,6 +565,31 @@
+     return E_NOTIMPL;
+ }
+ 
++static const int *yuv_coefficients(const MFVIDEOFORMAT *format)
++{
++    switch (format->videoInfo.TransferMatrix)
++    {
++    case MFVideoTransferMatrix_BT709: return sws_getCoefficients(SWS_CS_ITU709);
++    case MFVideoTransferMatrix_SMPTE240M: return sws_getCoefficients(SWS_CS_SMPTE240M);
++    case MFVideoTransferMatrix_BT2020_10:
++    case MFVideoTransferMatrix_BT2020_12: return sws_getCoefficients(SWS_CS_BT2020);
++    default: return sws_getCoefficients(SWS_CS_DEFAULT);
++    }
++}
++
++/* without this, every video is taken for BT.601; a side that names no matrix has the other's */
++static void set_yuv_matrix(SwsContext *context, const MFVIDEOFORMAT *input, const MFVIDEOFORMAT *output)
++{
++    int *input_table, *output_table, input_range, output_range, brightness, contrast, saturation;
++
++    if (!input->videoInfo.TransferMatrix) input = output;
++    if (!output->videoInfo.TransferMatrix) output = input;
++    if (sws_getColorspaceDetails(context, &input_table, &input_range, &output_table, &output_range,
++            &brightness, &contrast, &saturation) >= 0)
++        sws_setColorspaceDetails(context, yuv_coefficients(input), input_range, yuv_coefficients(output),
++                output_range, brightness, contrast, saturation);
++}
++
+ static HRESULT color_convert_init(struct color_convert *impl)
+ {
+     HRESULT hr;
+@@ -602,6 +627,8 @@
+ 
+     if ((ret = sws_init_context(impl->context, NULL, NULL)) < 0)
+         goto failed;
++    if (impl->input_format.videoInfo.TransferMatrix || impl->output_format.videoInfo.TransferMatrix)
++        set_yuv_matrix(impl->context, &impl->input_format, &impl->output_format);
+ 
+     TRACE("input %s -> output %s\n", debugstr_avframe(&impl->input_frame), debugstr_avframe(&impl->output_frame));
+     return S_OK;
+--- a/dlls/msvproc/video_processor.c
++++ b/dlls/msvproc/video_processor.c
+@@ -527,6 +527,31 @@
+     return hr;
+ }
+ 
++static const int *yuv_coefficients(const MFVIDEOFORMAT *format)
++{
++    switch (format->videoInfo.TransferMatrix)
++    {
++    case MFVideoTransferMatrix_BT709: return sws_getCoefficients(SWS_CS_ITU709);
++    case MFVideoTransferMatrix_SMPTE240M: return sws_getCoefficients(SWS_CS_SMPTE240M);
++    case MFVideoTransferMatrix_BT2020_10:
++    case MFVideoTransferMatrix_BT2020_12: return sws_getCoefficients(SWS_CS_BT2020);
++    default: return sws_getCoefficients(SWS_CS_DEFAULT);
++    }
++}
++
++/* without this, every video is taken for BT.601; a side that names no matrix has the other's */
++static void set_yuv_matrix(SwsContext *context, const MFVIDEOFORMAT *input, const MFVIDEOFORMAT *output)
++{
++    int *input_table, *output_table, input_range, output_range, brightness, contrast, saturation;
++
++    if (!input->videoInfo.TransferMatrix) input = output;
++    if (!output->videoInfo.TransferMatrix) output = input;
++    if (sws_getColorspaceDetails(context, &input_table, &input_range, &output_table, &output_range,
++            &brightness, &contrast, &saturation) >= 0)
++        sws_setColorspaceDetails(context, yuv_coefficients(input), input_range, yuv_coefficients(output),
++                output_range, brightness, contrast, saturation);
++}
++
+ static HRESULT video_processor_init(struct video_processor *impl)
+ {
+     BOOL bottom_up = !impl->device_manager; /* when not D3D-enabled, the transform outputs bottom up RGB buffers */
+@@ -567,6 +592,8 @@
+ 
+     if ((ret = sws_init_context(impl->context, NULL, NULL)) < 0)
+         goto failed;
++    if (impl->input_format->videoInfo.TransferMatrix || impl->output_format->videoInfo.TransferMatrix)
++        set_yuv_matrix(impl->context, impl->input_format, impl->output_format);
+ 
+     TRACE("input %s -> output %s\n", debugstr_avframe(&impl->input_frame), debugstr_avframe(&impl->output_frame));
+     return S_OK;
+--- a/dlls/winegstreamer/mfplat.c
++++ b/dlls/winegstreamer/mfplat.c
+@@ -265,6 +265,8 @@
+             IMFMediaType_SetUINT32(type, &MF_MT_COMPRESSED, FALSE);
+             IMFMediaType_SetUINT32(type, &MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+             IMFMediaType_SetUINT32(type, &MF_MT_VIDEO_ROTATION, MFVideoRotationFormat_0);
++            if (format->u.video.matrix)
++                IMFMediaType_SetUINT32(type, &MF_MT_YUV_MATRIX, format->u.video.matrix);
+ 
+             if (format->u.video.height < 0)
+                 stride = -stride;
+--- a/dlls/winegstreamer/unixlib.h
++++ b/dlls/winegstreamer/unixlib.h
+@@ -163,6 +163,7 @@
+              * indicates bottom-up video. */
+             int32_t width, height;
+             uint32_t fps_n, fps_d;
++            uint32_t matrix; /* MFVideoTransferMatrix of a YUV format, 0 if the video does not say. */
+             RECT padding;
+             uint32_t profile;
+             uint32_t level;
+--- a/dlls/winegstreamer/wg_format.c
++++ b/dlls/winegstreamer/wg_format.c
+@@ -37,6 +37,7 @@
+ #include "winternl.h"
+ #include "codecapi.h"
+ #include "dshow.h"
++#include "mfobjects.h"
+ 
+ #include "unix_private.h"
+ 
+@@ -168,6 +169,23 @@
+     }
+ }
+ 
++static uint32_t video_matrix_from_gst(GstVideoColorMatrix matrix)
++{
++    switch (matrix)
++    {
++        case GST_VIDEO_COLOR_MATRIX_BT709:
++            return MFVideoTransferMatrix_BT709;
++        case GST_VIDEO_COLOR_MATRIX_BT601:
++            return MFVideoTransferMatrix_BT601;
++        case GST_VIDEO_COLOR_MATRIX_SMPTE240M:
++            return MFVideoTransferMatrix_SMPTE240M;
++        case GST_VIDEO_COLOR_MATRIX_BT2020:
++            return MFVideoTransferMatrix_BT2020_10;
++        default:
++            return MFVideoTransferMatrix_Unknown;
++    }
++}
++
+ static void wg_format_from_video_info(struct wg_format *format, const GstVideoInfo *info)
+ {
+     format->major_type = WG_MAJOR_TYPE_VIDEO;
+@@ -176,6 +194,7 @@
+     format->u.video.height = GST_VIDEO_INFO_HEIGHT(info);
+     format->u.video.fps_n = GST_VIDEO_INFO_FPS_N(info);
+     format->u.video.fps_d = GST_VIDEO_INFO_FPS_D(info);
++    format->u.video.matrix = video_matrix_from_gst(GST_VIDEO_INFO_COLORIMETRY(info).matrix);
+ }
+ 
+ static void wg_format_from_caps_audio_mpeg1(struct wg_format *format, const GstCaps *caps)

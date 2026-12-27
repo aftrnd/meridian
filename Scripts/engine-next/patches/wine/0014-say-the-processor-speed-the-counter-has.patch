@@ -1,0 +1,68 @@
+ntdll, wineboot: Say the same processor speed as the emulator's counter.
+
+A program takes the speed of the time stamp counter for the speed of the
+processor, and some compare it with what Windows says. The emulator makes the
+counter from the system's own, doubled until it is 3 GHz or more. Windows said
+1000 MHz in one place; in the registry it said the speed of the system's
+counter itself, which is 1000 on a new Mac and 24 on one whose counter runs at
+24 MHz: a game that checks for a fast enough processor would have refused.
+
+Both places now give the counter's speed, 4000 or 3072 (Dec 16 2026).
+
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4714,9 +4714,23 @@
+ 	FIXME("SystemBatteryState not implemented on this platform\n");
+ 	return STATUS_NOT_IMPLEMENTED;
+ }
++
++#endif
++
++#if defined(__APPLE__) && defined(__aarch64__)
++/* To a program, the processor's speed is the speed its time stamp counter has. The emulator makes
++ * that from the system's counter, doubled until it is 3 GHz or more: both have to say the same. */
++static unsigned int get_emulated_mhz(void)
++{
++    UINT64 freq;
+ 
++    __asm__( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
++    while (freq && freq < 3000000000) freq *= 2;
++    return freq / 1000000;
++}
+ #endif
+ 
++
+ /******************************************************************************
+  *              NtPowerInformation  (NTDLL.@)
+  */
+@@ -4785,7 +4799,11 @@
+ 
+     case ProcessorInformation:
+     {
++#if defined(__APPLE__) && defined(__aarch64__)
++        const int cannedMHz = get_emulated_mhz();
++#else
+         const int cannedMHz = 1000; /* We fake a 1GHz processor if we can't conjure up real values */
++#endif
+         PROCESSOR_POWER_INFORMATION* cpu_power = output;
+         int i, out_cpus;
+ 
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -318,16 +318,7 @@
+ 
+     return freq;
+ }
+-
+-#elif defined(__aarch64__)
+ 
+-static UINT64 read_tsc_frequency(void)
+-{
+-    UINT64 tsc_frequency;
+-    __asm__ volatile( "mrs %[Res], CNTFRQ_EL0" : [Res] "=r" (tsc_frequency) );
+-    return tsc_frequency;
+-}
+-
+ #else
+ 
+ static UINT64 read_tsc_frequency(void)

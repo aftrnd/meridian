@@ -1,0 +1,61 @@
+dxmt: A device ends after its work.
+
+When a program let go of a device, its pipelines, its shader compiler and its
+state objects were destroyed first, and the encoding thread was stopped last.
+That thread may still be at work on what the program submitted just before. It
+then used a pipeline that was gone, which crashed, or waited for one that nobody
+was left to compile, and the release never returned. Windows lets a program
+release a device with work under way.
+
+The device now waits for what was submitted, the GPU's part too, before it takes
+anything apart. What was recorded and never flushed is dropped, as before, but
+before the device's command lists end: a list that was executed and not flushed
+was used after it was gone, and that crashed too.
+
+A program may also end while a library of it holds a device, and let go of it on
+the way out. The threads that would finish the work have ended by then, so there
+is nothing to wait for: the program would stay for good. The same goes for a
+window's swap chain, which waits the same way.
+
+test/shared.c, 20 devices, each released right after the flush of its first
+draw: the second one crashed a 64-bit program and held a 32-bit one for good,
+and now all 20 end. test/ending.c, 50 devices with a list that was never
+flushed: a crash, and now all 50 end; and a program that leaves with a busy
+device ends as well (Dec 22 2026, 64-bit and 32-bit).
+
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1156,6 +1156,9 @@
+   }
+ 
+   ~MTLD3D11DXGIDevice() {
++    // The encoding thread and the GPU may be at work still for this device, with
++    // pipelines and resources that end with it.
++    cmd_queue_.Finish();
+     if (local_kmt_) {
+       D3DKMT_DESTROYDEVICE destroy = {};
+       destroy.hDevice = local_kmt_;
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -333,7 +333,21 @@
+ 
+   void
+   WaitCPUFence(uint64_t seq) {
++    // When the program is ending, so has the thread that would signal.
++    if (unlikely(this_thread::isInModuleDetachment()))
++      return;
+     cpu_coherent.wait(seq);
++  };
++
++  /**
++  The device ends. Its commands use objects that end with it, the ones that were
++  recorded and never submitted too, so they go before it is taken apart.
++  */
++  void
++  Finish() {
++    WaitCPUFence(CurrentSeqId() - 1);
++    for (auto &chunk : chunks)
++      chunk.reset();
+   };
+ 
+   std::tuple<WMT::Buffer, uint64_t>

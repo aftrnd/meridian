@@ -1,0 +1,41 @@
+ntdll: The program goes on after a call into macOS that aborts.
+
+Metal calls abort() when it is asked for what it must not be ("failed assertion
+`drawable must not be nil.'"), and so do other parts of macOS. Wine caught that and
+tried to run the program's exception code from inside the call; the fault this made
+is what ended the call, and the program went on. But macOS's abort() blocks every
+signal in every thread of the process before it raises its own, and that stayed. No
+thread could be suspended from then on, so a C# game waited for ever at its next
+garbage collection and any program at its end, and a thread that ran into a guarded
+page could not handle it.
+
+The handler undoes the blocking now (sigprocmask() is for all threads on macOS,
+which is how abort() does it), and it fails the call itself, as a fault in one does.
+
+Test: run-ending.sh abort, 64-bit and 32-bit. It said "no thread can be stopped
+after an abort" before.
+
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1492,6 +1492,21 @@
+                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
+                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
+ 
++#ifdef __APPLE__
++    /* macOS's abort() blocks all signals in all threads first. They stay blocked if the
++     * process goes on: no thread could be suspended, and none could handle a fault. Its
++     * sigprocmask() is for all threads, so it can undo that too. */
++    sigset_t none;
++
++    sigemptyset( &none );
++    sigprocmask( SIG_SETMASK, &none, NULL );
++    pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++    sigcontext->uc_sigmask = none;
++#endif
++
++    /* a call to the Unix side that aborts has failed, and the program goes on */
++    if (handle_syscall_fault( data, sigcontext, &rec )) return;
++
+     save_context( &context, sigcontext );
+     setup_raise_exception( data, sigcontext, &rec, &context );
+ }

@@ -1,0 +1,117 @@
+server: Save the registry from a copy of the server, so that no client waits.
+
+Every 30 seconds the server writes the registry branches that changed. It is
+single threaded, and a whole system.reg (3.9 MB) took about 40 ms on an M
+series Mac, during which no request of any client was answered.
+
+Sound showed it. The audio driver's timer thread sets an event through the
+server every 10 ms, so it stood still too, and the device ran out of sound
+once at 30 seconds in every run: the late wake ended within 2 ms of the
+files' modification times (Dec 15 2026, test/audio.c and two games).
+
+The periodic save is now done by a forked copy, which holds the registry as
+it was at that moment, writes it and exits. Keys count as saved from the
+fork on, and as modified again if the copy reports a failure. The save at
+exit is still the server's own, after the copy has ended, so older files
+never replace newer ones.
+
+macOS only as it stands: the ptrace code of other systems collects every
+child itself, and would take the copy's result from the registry code.
+
+--- a/server/mach.c	2026-12-15 14:32:28
++++ b/server/mach.c	2026-12-15 14:32:28
+@@ -52,7 +52,7 @@
+ 
+ void sigchld_callback(void)
+ {
+-    assert(0);  /* should never be called on MacOS */
++    /* the only child is the one that saves the registry, which collects it itself */
+ }
+ 
+ static void mach_set_error(kern_return_t mach_error)
+--- a/server/registry.c	2026-12-15 14:32:28
++++ b/server/registry.c	2026-12-15 14:32:28
+@@ -36,6 +36,7 @@
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <sys/wait.h>
+ #include <unistd.h>
+ #ifdef HAVE_SYS_PERSONALITY_H
+ #include <sys/personality.h>
+@@ -127,6 +128,7 @@
+ static const timeout_t ticks_1601_to_1970 = (timeout_t)86400 * (369 * 365 + 89) * TICKS_PER_SEC;
+ static const timeout_t save_period = 30 * -TICKS_PER_SEC;  /* delay between periodic saves */
+ static struct timeout_user *save_timeout_user;  /* saving timer */
++static pid_t save_pid;  /* copy of the server that is saving the registry, if any */
+ static enum prefix_type { PREFIX_UNKNOWN, PREFIX_32BIT, PREFIX_64BIT } prefix_type;
+ 
+ static const WCHAR wow6432node[] = {'W','o','w','6','4','3','2','N','o','d','e'};
+@@ -2082,16 +2084,52 @@
+     return ret;
+ }
+ 
+-/* periodic saving of the registry */
+-static void periodic_save( void *arg )
++/* collect the copy that was saving the registry; returns 0 if it is still running */
++static int finish_background_save( int options )
+ {
+-    int i;
++    int i, status;
++    pid_t pid;
+ 
+-    if (fchdir( config_dir_fd ) == -1) return;
+-    save_timeout_user = NULL;
++    if (!save_pid) return 1;
++    while ((pid = waitpid( save_pid, &status, options )) == -1 && errno == EINTR) /* nothing */;
++    if (!pid) return 0;
++    save_pid = 0;
++    if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status))  /* not saved, so save everything again */
++        for (i = 0; i < save_branch_count; i++) make_dirty( save_branch_info[i].key );
++    return 1;
++}
++
++/* save the modified registry branches from a copy of the server, so that no client waits for it */
++static void start_background_save(void)
++{
++    int i, ret = 0;
++
+     for (i = 0; i < save_branch_count; i++)
+-        save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
++        if (save_branch_info[i].key->flags & KEY_DIRTY) break;
++    if (i == save_branch_count) return;
++
++    switch ((save_pid = fork()))
++    {
++    case 0:
++        if (fchdir( config_dir_fd ) == -1) _exit( 1 );
++        for (i = 0; i < save_branch_count; i++)
++            if (!save_branch( save_branch_info[i].key, save_branch_info[i].filename )) ret = 1;
++        _exit( ret );
++    case -1:
++        save_pid = 0;
++        flush_registry();
++        break;
++    default:
++        for (i = 0; i < save_branch_count; i++) make_clean( save_branch_info[i].key );
++        break;
++    }
++}
++
++/* periodic saving of the registry */
++static void periodic_save( void *arg )
++{
++    save_timeout_user = NULL;
++    if (finish_background_save( WNOHANG )) start_background_save();
+     set_periodic_save_timer();
+ }
+ 
+@@ -2107,6 +2145,7 @@
+ {
+     int i;
+ 
++    finish_background_save( 0 );  /* or it could replace what is saved here with older files */
+     if (fchdir( config_dir_fd ) == -1) return;
+     for (i = 0; i < save_branch_count; i++)
+     {

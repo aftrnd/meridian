@@ -1,0 +1,65 @@
+Keep x86's memory order on every thread.
+
+A processor with x86's memory order shows a thread's writes to the others in
+the order they were made. Apple's processors do so when asked, and FEX then
+leaves the barriers out of the translated code. FEX asked once, for the
+thread that starts the program: on Linux threads started later inherit the
+answer, on macOS they don't. So every other thread ran without barriers and
+without the order: a reader saw a flag and not yet the data written before it
+in about 2% of the tries of test/order.c, in 64-bit and 32-bit programs (Dec
+16 2026). It is none now, as under Rosetta.
+
+Each thread now turns the order on before it runs any translated code.
+
+--- a/Source/Windows/Common/TSOHandlerConfig.h
++++ b/Source/Windows/Common/TSOHandlerConfig.h
+@@ -18,6 +18,7 @@
+     }
+ 
+     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      HardwareTSO = true;
+       CTX.SetHardwareTSOSupport(true);
+     }
+ 
+@@ -29,11 +30,21 @@
+     }
+   }
+ 
++  // macOS keeps the memory order per thread, and a new thread starts with Arm's. The translated code has no barriers once
++  // the hardware is known to keep x86's order, so every thread has to turn it on before it runs any.
++  void InitializeThread() const {
++    if (HardwareTSO && !FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      ERROR_AND_DIE_FMT("Couldn't turn on hardware TSO for a new thread");
++    }
++  }
++
+   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType GetUnalignedHandlerType() const {
+     return UnalignedHandlerType;
+   }
+ 
+ private:
++  bool HardwareTSO {};
++
+   FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+   FEX_CONFIG_OPT(HalfBarrierTSOEnabled, HALFBARRIERTSOENABLED);
+   FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -774,6 +774,7 @@
+   static constexpr size_t DefaultWow64CS {4};
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
++  Context::HandlerConfig->InitializeThread();
+   auto* Thread = CTX->CreateThread();
+ 
+   // Default segment setup.
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1278,6 +1278,7 @@
+   CPUArea.EmulatorStackLimit() = EmulatorStack;
+   CPUArea.EmulatorStackBase() = EmulatorStack + EmulatorStackSize;
+ 
++  Exception::HandlerConfig->InitializeThread();
+   auto* Thread = CTX->CreateThread();
+ 
+   // Default segment setup.

@@ -1,0 +1,153 @@
+dxmt: A texture starts with all of its data, whatever its pitch says.
+
+A program gives a texture's starting data with two pitches: how far apart its rows
+and its images are. Where there is only one row (a 1D texture, a texture one pixel
+or one block high) or one image, the pitch says nothing, and programs leave it at 0
+or at whatever they had. DXMT copied "at most a pitch" of each row and image: a 0
+left the texture without its data, a small number gave it the first few pixels.
+It went the other way too: a pitch wider than a row made a dynamic texture's rows
+take the padding along, into the next row and, at the last one, out of the texture.
+
+So a row is as long as the texture's own, always, and a pitch only says where the
+next one starts. (A subresource update did it this way already.)
+
+And a copy from one staging texture to another left out compressed ones ("copy
+between staging BC texture"): it is the same copy, counted in blocks.
+
+Alloy's fixes for the first part (its 0013 and 0014, LGPL-2.1 or later) named the
+places. Test: run-loose.sh textures.
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -3928,21 +3928,19 @@
+                 cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+           auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
+           auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+-          if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+-            ERR("copy between staging BC texture");
+-            return;
+-          }
++          // a compressed texture is laid out in blocks of 4 by 4 pixels
++          const uint32_t block = cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+           for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
+-            for (unsigned offset_y = 0; offset_y < cmd.SrcSize.height; offset_y++) {
++            for (unsigned offset_y = 0; offset_y < align(cmd.SrcSize.height, block) / block; offset_y++) {
+               auto src_offset = (cmd.SrcOrigin.z + offset_z) * src_->bytesPerImage +
+-                                (cmd.SrcOrigin.y + offset_y) * src_->bytesPerRow +
+-                                cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
++                                (cmd.SrcOrigin.y / block + offset_y) * src_->bytesPerRow +
++                                cmd.SrcOrigin.x / block * cmd.SrcFormat.BytesPerTexel;
+               auto dst_offset = (cmd.DstOrigin.z + offset_z) * dst_->bytesPerImage +
+-                                (cmd.DstOrigin.y + offset_y) * dst_->bytesPerRow +
+-                                cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
++                                (cmd.DstOrigin.y / block + offset_y) * dst_->bytesPerRow +
++                                cmd.DstOrigin.x / block * cmd.DstFormat.BytesPerTexel;
+               auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+               cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
+-              cmdcp.copy_length = cmd.SrcSize.width * cmd.DstFormat.BytesPerTexel;
++              cmdcp.copy_length = align(cmd.SrcSize.width, block) / block * cmd.DstFormat.BytesPerTexel;
+               cmdcp.src = src->buffer();
+               cmdcp.src_offset = src_sub_offset + src_offset;
+               cmdcp.dst = dst->buffer();
+--- a/src/d3d11/d3d11_resource_staging.cpp
++++ b/src/d3d11/d3d11_resource_staging.cpp
+@@ -127,8 +127,6 @@
+     return E_INVALIDARG;
+   }
+   std::vector<Rc<StagingResource>> subresources;
+-  bool is_1d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
+-  bool is_3d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
+   for (auto &sub : EnumerateSubresources(finalDesc)) {
+     uint32_t w, h, d;
+     GetMipmapSize(&finalDesc, sub.MipLevel, &w, &h, &d);
+@@ -140,13 +138,16 @@
+     auto buffer = new StagingResource(metal, buf_len, bpr, bpi);
+     if (pInitialData) {
+       auto mapped = buffer->mappedImmediateMemory();
+-      auto bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;
+-      auto bpr_read = is_1d_tex ? 0 : pInitialData[sub.SubresourceId].SysMemPitch;
++      auto &data = pInitialData[sub.SubresourceId];
++      // a pitch says where the next row or image starts, not how long a row is:
++      // where there is only one of them it means nothing, and may be 0
++      uint32_t row_length, _, __;
++      GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, row_length, _, __, false);
+       for (auto image = 0u; image < d; image++) {
+         for (auto row = 0u; row < (bpi / bpr); row++) {
+           auto dst_data = ptr_add(mapped, image * bpi + row * bpr);
+-          auto src_data = ptr_add(pInitialData[sub.SubresourceId].pSysMem, image * bpi_read + row * bpr_read);
+-          memcpy(dst_data, src_data, std::min(bpr, bpr_read));
++          auto src_data = ptr_add(data.pSysMem, size_t(image) * data.SysMemSlicePitch + size_t(row) * data.SysMemPitch);
++          memcpy(dst_data, src_data, row_length);
+         }
+       }
+     }
+--- a/src/d3d11/d3d11_texture_linear.cpp
++++ b/src/d3d11/d3d11_texture_linear.cpp
+@@ -60,15 +60,14 @@
+     D3D11_ASSERT(_.ptr() == nullptr);
+ 
+     if (pInitialData) {
+-      if (pInitialData->SysMemPitch != bytes_per_row_) {
+-        for (unsigned row = 0; row < this->texture_->height(); row++) {
+-          memcpy(
+-              ptr_add(allocation->mappedMemory, row * bytes_per_row_),
+-              ptr_add(pInitialData->pSysMem, row * pInitialData->SysMemPitch),
+-              pInitialData->SysMemPitch);
+-        }
+-      } else {
+-        memcpy(allocation->mappedMemory, pInitialData->pSysMem, bytes_per_image);
++      // the pitch says where the next row starts, not how long a row is
++      uint32_t row_length, _, __;
++      GetLinearTextureLayout(device, *pDesc, 0, row_length, _, __, false);
++      for (unsigned row = 0; row < this->texture_->height(); row++) {
++        memcpy(
++            ptr_add(allocation->mappedMemory, row * bytes_per_row_),
++            ptr_add(pInitialData->pSysMem, size_t(row) * pInitialData->SysMemPitch),
++            row_length);
+       }
+     }
+     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -262,15 +262,12 @@
+     break;
+   }
+ 
+-  bool is_1d_tex = (texture->textureType() == WMTTextureType1D) || (texture->textureType() == WMTTextureType1DArray);
++  // the pitches say where the next row and the next image start, not how long one
++  // is: where there is only one of them they mean nothing, and may be 0
+   bool is_3d_tex = texture->textureType() == WMTTextureType3D;
+   size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
+   size_t bytes_per_row_needed = texel_size * align(width_sub, block_size) / block_size;
+-  size_t bytes_per_row_increment = is_1d_tex ? bytes_per_row_needed : row_pitch;
+-  size_t bytes_per_row_valid = is_1d_tex ? bytes_per_row_needed : std::min(row_pitch, bytes_per_row_needed);
+   size_t bytes_per_image_needed = bytes_per_row_needed * align(height_sub, block_size) / block_size;
+-  size_t bytes_per_image_increment = is_3d_tex ? depth_pitch : bytes_per_image_needed;
+-  size_t bytes_per_image_valid = is_3d_tex ? std::min(depth_pitch, bytes_per_image_needed) : bytes_per_image_needed;
+   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+@@ -280,18 +277,16 @@
+     ALLOC_GPU(temp, total_bytes_needed);
+ 
+     for (auto depth = 0u; depth < depth_sub; depth++) {
+-      if (bytes_per_row_increment != bytes_per_row_needed) {
++      if (row_pitch != bytes_per_row_needed) {
+         for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
+           auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
+-          auto length = bytes_per_row_valid;
+-          auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
+-          temp.updateContents(offset, src_data, length);
++          auto src_data = ptr_add(data, depth * depth_pitch + row * row_pitch);
++          temp.updateContents(offset, src_data, bytes_per_row_needed);
+         }
+       } else {
+         auto offset = temp_offset + depth * bytes_per_image_needed;
+-        auto length = bytes_per_image_valid;
+-        auto src_data = ptr_add(data, depth * bytes_per_image_increment);
+-        temp.updateContents(offset, src_data, length);
++        auto src_data = ptr_add(data, depth * depth_pitch);
++        temp.updateContents(offset, src_data, bytes_per_image_needed);
+       }
+     }
+ 

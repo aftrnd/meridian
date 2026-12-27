@@ -1,0 +1,143 @@
+Turn the float mode on only where float maths runs, in 32-bit programs too.
+
+Patch 0006 did this for 64-bit programs: changing FPCR is slow, so the mode that
+x86 scalar float instructions run in goes on in front of the first float
+operation and off on the way to native code, each only when it isn't so
+already. 32-bit programs were left out because Windows itself is translated for
+them, so calls into it stay inside. But each call into the system leaves, and a
+game makes thousands of those a frame to draw.
+
+Now they have the same. Besides FPCR.NEP and FPCR.AH, which 64-bit programs
+switch, this one has FPCR.FIZ, which follows the program's own setting, so the
+way out looks at that bit as well.
+
+A Vulkan call in a 32-bit program: 46 ns before, 26 after.
+
+test/floatmode.c compares every kind of float instruction after a system call
+and after other float maths, to the last bit.
+
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -700,12 +700,19 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
+     //
+     // Additional interesting AFP bits:
+     // FIZ(0): Flush Inputs to Zero
++    //
++    // Writing FPCR is slow, and often none of them is on, see Arm64JITCore::EmitSetFloatMode. The flags are still the guest's.
++    ARMEmitter::ForwardLabel On, Off;
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++    (void)tbnz(TmpReg, 2, &On);
++    (void)tbz(TmpReg, 0, &Off);
++    (void)Bind(&On);
+     bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
+         (1U << 2) |   // NEP
+           (1U << 1) | // AH
+           (1U << 0)); // FIZ
+     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++    (void)Bind(&Off);
+   }
+ #endif
+ 
+@@ -833,7 +840,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+     msr(ARMEmitter::SystemRegister::NZCV, TmpReg);
+   }
+ 
+-  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
++  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs, .SetFloatMode = Options.SetFloatMode});
+ 
+   if (Options.FPRs) {
+     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -171,6 +171,7 @@ protected:
+     uint32_t FPRFillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    bool SetFloatMode {true};
+   };
+ 
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -549,9 +549,11 @@ void Dispatcher::EmitDispatcher() {
+ 
+     // Fix the stack and any values that were stepped on
+     // Syscall result is in any static register that the frontend desired.
++    // The float mode stays off, as native code left it. Blocks that need it turn it on, see Arm64JITCore::EmitSetFloatMode.
+     FillStaticRegs({
+       .OptionalReg = ARMEmitter::Reg::r1,
+       .OptionalReg2 = ARMEmitter::Reg::r2,
++      .SetFloatMode = false,
+     });
+ 
+     // Now the registers we've spilled are back in their original host registers
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -805,7 +805,6 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+ #endif
+ }
+ 
+-#ifdef ARCHITECTURE_arm64ec
+ // Float maths depends on FPCR.NEP and FPCR.AH when the host has AFP: which bits a scalar operation leaves alone, how
+ // fmin and fmax choose, the sign of a default NaN and how precise the RPRES estimates are.
+ static bool NeedsFloatMode(FEXCore::IR::IROps Op) {
+@@ -878,20 +877,22 @@ static bool NeedsFloatMode(FEXCore::IR::IROps Op) {
+   }
+ }
+ 
+-// Every call from translated code into Windows is a trip through native code, which wants FPCR.NEP and FPCR.AH off.
+-// Changing FPCR is slow and reading it is not, so it's only changed when the code on one of the sides needs it:
+-// ExitFunctionEC turns the mode off when it's on, and the first float operation of a block turns it on when it's off.
++// Every call from translated code into Windows, or a 32-bit program's into the system, is a trip through native code, which
++// wants FPCR.NEP and FPCR.AH off. Changing FPCR is slow and reading it is not, so it's only changed when the code on one of
++// the sides needs it: ExitFunctionEC and SpillStaticRegs turn the mode off when it's on, and the first float operation of a
++// block turns it on when it's off.
+ void Arm64JITCore::EmitSetFloatMode() {
+   ARMEmitter::ForwardLabel AlreadySet;
+   mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+   (void)tbnz(TMP1, 2, &AlreadySet);
+-  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1,
+-      (1U << 2) |   // NEP
+-        (1U << 1)); // AH
+-  msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++#ifdef ARCHITECTURE_arm64ec
++  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false});
++#else
++  // SpillStaticRegs turned this one off too.
++  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = true});
++#endif
+   (void)Bind(&AlreadySet);
+ }
+-#endif
+ 
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+@@ -1081,16 +1082,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       BindOrRestart(Target);
+     }
+ 
+-#ifdef ARCHITECTURE_arm64ec
+     bool FloatModeKnownSet = !HostSupportsAFP;
+-#endif
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+-#ifdef ARCHITECTURE_arm64ec
+       if (!FloatModeKnownSet && NeedsFloatMode(IROp->Op)) {
+         EmitSetFloatMode();
+         FloatModeKnownSet = true;
+       }
+-#endif
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -658,9 +658,7 @@ private:
+   void EmitSuspendInterruptCheck();
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+-#ifdef ARCHITECTURE_arm64ec
+   void EmitSetFloatMode();
+-#endif
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 

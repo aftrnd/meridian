@@ -1,0 +1,1611 @@
+ntdll, server: Synchronization objects in shared memory on macOS.
+
+Every wait, every SetEvent, ReleaseSemaphore and ReleaseMutex was a request to
+the server: 17 us to hand a signal to another thread and get one back, with
+the server as the one queue for all threads of all programs. Wine 12 can keep
+these objects out of the server, with a Linux kernel driver (ntsync). macOS
+has nothing like it, but since 14.4 it has public calls to sleep on an address
+in shared memory, and the rest can be built on them.
+
+The server creates one piece of shared memory and gives it to every process.
+It holds the state of all events, semaphores and mutexes, and what threads are
+waiting for. include/wine/mac_sync.h has the rules. What matters most:
+
+- No locks in there. A thread can be suspended or killed at any point, games'
+  garbage collectors do it all the time, and must not hold up another one. A
+  thread that is suspended or killed first hands on what it was woken for.
+- Waits for one object sleep on the object, waits for several on the thread.
+- A thread that hands work back and forth with another looks for up to 5 us
+  before it sleeps, but only where waits were that short lately. Falling
+  asleep and being woken costs 6 us.
+- The server still owns the handles and everything that lasts: it creates the
+  objects, marks the mutexes of dead threads as abandoned, and signals its own
+  objects (processes, threads, timers, files) in the same memory.
+
+Measured (M5 Ultra, macOS 27.2.1, Dec 15 2026): 10,000 round trips of two
+events between two threads in test/cpu.c take 172 ms before and 4.4 ms after;
+in Meridian's released engine, which has msync, 45 ms. Between two processes a
+round trip takes 28.4 us before and 0.4 us after.
+
+Checked with Wine's own tests of the affected modules, which give the same
+result with and without it, and with test/sync.c.
+
+WINE_INPROC_SYNC=0 in the server's environment turns it off.
+
+--- /dev/null
++++ b/include/wine/mac_sync.h
+@@ -0,0 +1,236 @@
++/*
++ * In-process synchronization objects for macOS
++ *
++ * Copyright 2026 Meridian
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_MAC_SYNC_H
++#define __WINE_WINE_MAC_SYNC_H
++
++/* macOS has no ntsync device. The objects live in memory that the server shares
++ * with every client, and threads sleep on that memory with the system's
++ * wait-on-address calls.
++ *
++ * There is no lock in this memory: a thread can be suspended or killed at any
++ * point without holding up another one. These are the rules that make it work:
++ *
++ * - Whoever waits first says so, then looks at the object. Whoever signals first
++ *   changes the object, then looks for waiters. Every access is sequentially
++ *   consistent, so at least one of the two sees the other.
++ *
++ * - A thread waiting for one object sleeps on the object's "word"; the kernel
++ *   picks which one wakes. A thread waiting for several sleeps on its own "wake"
++ *   and leaves its number in a "waiters" entry of each object. Whoever signals
++ *   takes the number out and wakes that thread.
++ *
++ * - An object that satisfies one thread wakes one thread. A thread that was
++ *   woken that way and leaves without taking the object wakes the next one.
++ *   Waiters for all of several objects can't promise that they take it: they are
++ *   marked, always woken, and not counted.
++ *
++ * - A thread that gets suspended or killed says so first ("away"), then finishes
++ *   what it was doing for others: it wakes the waiters of an object it is just
++ *   signaling, and the next waiter of an object it was woken for. Whoever signals
++ *   doesn't count a thread that is away.
++ *
++ * - Setting an event that stays signaled releases everyone who is waiting, even
++ *   if it is reset before they get to look. So it counts how often it was set,
++ *   in the same word, and a waiter compares that with the number it started with.
++ *
++ * - A thread writes the objects it is using into its "waits" or "signals" and
++ *   then checks their generation. The server changes the generation when it
++ *   destroys an object, and reuses one only when no thread is using it.
++ */
++
++#include <stdint.h>
++#include <os/os_sync_wait_on_address.h>
++
++#define MAC_SYNC_OBJECTS    (1u << 20)
++#define MAC_SYNC_THREADS    (1u << 15)
++#define MAC_SYNC_WAIT_ALL   0x8000        /* in a waiters entry: waits for all its objects */
++#define MAC_SYNC_ABANDONED  (~0u)         /* state of a mutex whose owner is gone */
++#define MAC_SYNC_SET        0x100         /* added to changes when an event that stays signaled is set */
++
++struct mac_sync_object
++{
++    union
++    {
++        struct
++        {
++            unsigned int state;           /* event: signaled, semaphore: count, mutex: owner */
++            unsigned int changes;         /* number of sets, and alerts for sleepers in the low byte */
++        };
++        uint64_t         word;            /* what the sleepers sleep on */
++    };
++    unsigned int         type;            /* enum inproc_sync_type */
++    unsigned int         info;            /* event: stays signaled, semaphore: maximum, mutex: recursion count */
++    unsigned int         generation;      /* changed when the object is destroyed */
++    unsigned int         sleepers;        /* threads that sleep on the word, or are about to */
++    unsigned int         crowded;         /* some waiters found no free entry: 1 for any, 2 for all */
++    unsigned int         quick;           /* how often waits were short lately, see wait_single() */
++    unsigned short       waiters[48];     /* threads waiting for several objects */
++};
++
++struct mac_sync_thread
++{
++    unsigned int         wake;            /* changed to wake the thread */
++    unsigned int         asleep;          /* the thread sleeps on "wake", or is about to */
++    unsigned int         alert;           /* a user APC is queued */
++    unsigned int         alertable;       /* object that it sleeps on, if an alert should wake it */
++    unsigned int         signals;         /* object that it is signaling */
++    unsigned int         waits[65];       /* objects that it is waiting for, up to the first 0 */
++    unsigned int         quick;           /* the same for waits for several objects */
++    unsigned int         away;            /* suspended or dead, takes no objects */
++    unsigned int         unused[24];
++};
++
++struct mac_sync_memory
++{
++    unsigned int           threads;       /* end of the part of the threads array that was ever used */
++    unsigned int           unused[95];
++    struct mac_sync_thread thread[MAC_SYNC_THREADS];  /* 0 is not used */
++    struct mac_sync_object object[MAC_SYNC_OBJECTS];  /* 0 is not used */
++};
++
++#define mac_load( ptr )            __atomic_load_n( ptr, __ATOMIC_SEQ_CST )
++#define mac_store( ptr, val )      __atomic_store_n( ptr, val, __ATOMIC_SEQ_CST )
++#define mac_add( ptr, val )        __atomic_add_fetch( ptr, val, __ATOMIC_SEQ_CST )
++#define mac_exchange( ptr, val )   __atomic_exchange_n( ptr, val, __ATOMIC_SEQ_CST )
++#define mac_cas( ptr, old, val )   __atomic_compare_exchange_n( ptr, old, val, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )
++
++static inline int mac_sync_is_signaled( struct mac_sync_object *object )
++{
++    unsigned int state = mac_load( &object->state );
++
++    if (object->type == INPROC_SYNC_MUTEX) return !state || state == MAC_SYNC_ABANDONED;
++    return state != 0;
++}
++
++static inline void mac_sync_wake_thread( struct mac_sync_thread *thread )
++{
++    mac_add( &thread->wake, 1 );
++    if (mac_load( &thread->asleep ))
++        os_sync_wake_by_address_any( &thread->wake, sizeof(thread->wake), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++}
++
++/* wake the threads that found no free waiters entry */
++static inline void mac_sync_wake_crowd( struct mac_sync_memory *memory, unsigned int index )
++{
++    unsigned int i, j, count = mac_load( &memory->threads );
++
++    /* first this, then the search: each of them sets it again before it goes back to sleep */
++    mac_store( &memory->object[index].crowded, 0 );
++
++    for (i = 1; i < count; i++)
++    {
++        struct mac_sync_thread *thread = &memory->thread[i];
++        unsigned int wait;
++
++        for (j = 0; (wait = mac_load( &thread->waits[j] )); j++)
++        {
++            if (wait != index) continue;
++            mac_sync_wake_thread( thread );
++            break;
++        }
++    }
++}
++
++/* wake threads after the object changed in a way that satisfies "count" of them, ~0u for all */
++static inline void mac_sync_wake( struct mac_sync_memory *memory, unsigned int index, unsigned int count )
++{
++    struct mac_sync_object *object = &memory->object[index];
++    unsigned int i, crowded;
++
++    if (mac_load( &object->sleepers ))
++    {
++        if (count == ~0u)
++            os_sync_wake_by_address_all( &object->word, sizeof(object->word), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++        else while (count && !os_sync_wake_by_address_any( &object->word, sizeof(object->word),
++                                                           OS_SYNC_WAKE_BY_ADDRESS_SHARED ))
++            count--;
++    }
++
++    for (i = 0; i < sizeof(object->waiters) / sizeof(object->waiters[0]); i++)
++    {
++        unsigned short waiter = mac_load( &object->waiters[i] );
++        struct mac_sync_thread *thread = &memory->thread[waiter & ~MAC_SYNC_WAIT_ALL];
++
++        if (!waiter || (!count && !(waiter & MAC_SYNC_WAIT_ALL))) continue;
++        if (!mac_cas( &object->waiters[i], &waiter, 0 )) continue;
++        mac_sync_wake_thread( thread );
++        if (count != ~0u && !(waiter & MAC_SYNC_WAIT_ALL) && !mac_load( &thread->away )) count--;
++    }
++
++    if ((crowded = mac_load( &object->crowded )) && (count || (crowded & 2)))
++        mac_sync_wake_crowd( memory, index );
++}
++
++/* to be called when a thread stops running for a while, or for good */
++static inline void mac_sync_leave( struct mac_sync_memory *memory, struct mac_sync_thread *thread )
++{
++    unsigned int i, index;
++
++    mac_store( &thread->away, 1 );
++
++    if ((index = mac_load( &thread->signals )) && index < MAC_SYNC_OBJECTS) mac_sync_wake( memory, index, ~0u );
++
++    for (i = 0; i < sizeof(thread->waits) / sizeof(thread->waits[0]); i++)
++    {
++        if (!(index = mac_load( &thread->waits[i] ))) break;
++        if (index < MAC_SYNC_OBJECTS && mac_sync_is_signaled( &memory->object[index] ))
++            mac_sync_wake( memory, index, 1 );
++    }
++}
++
++/* set an event to 1, or release those waiting for one that stays signaled and set it to 0 */
++static inline unsigned int mac_sync_set_event( struct mac_sync_memory *memory, unsigned int index, unsigned int state )
++{
++    struct mac_sync_object *object = &memory->object[index];
++    uint64_t word, set;
++    unsigned int prev;
++
++    if (!object->info)
++    {
++        if (!(prev = mac_exchange( &object->state, 1 ))) mac_sync_wake( memory, index, 1 );
++        return prev;
++    }
++
++    word = mac_load( &object->word );
++    do
++    {
++        prev = word;
++        set = (word >> 32) + (prev ? 0 : MAC_SYNC_SET);
++    } while (!mac_cas( &object->word, &word, (set << 32) | state ));
++    if (!prev) mac_sync_wake( memory, index, ~0u );
++    return prev;
++}
++
++/* wake a thread that sleeps on an object, for another reason than that object */
++static inline void mac_sync_wake_alertable( struct mac_sync_object *object )
++{
++    uint64_t word = mac_load( &object->word );
++    unsigned int changes;
++
++    do
++    {
++        changes = word >> 32;
++        changes = (changes & ~0xff) | ((changes + 1) & 0xff);
++    } while (!mac_cas( &object->word, &word, ((uint64_t)changes << 32) | (unsigned int)word ));
++    os_sync_wake_by_address_all( &object->word, sizeof(object->word), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++}
++
++#endif  /* __WINE_WINE_MAC_SYNC_H */
+--- /dev/null
++++ b/dlls/ntdll/unix/mac_sync.c
+@@ -0,0 +1,651 @@
++/*
++ * In-process synchronization objects for macOS, client side
++ *
++ * Copyright 2026 Meridian
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#ifdef __APPLE__
++
++#include "config.h"
++
++#include <assert.h>
++#include <pthread.h>
++#include <sched.h>
++#include <signal.h>
++#include <string.h>
++#include <time.h>
++#include <sys/mman.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winternl.h"
++#include "wine/server.h"
++#include "unix_private.h"
++#include "wine/mac_sync.h"
++
++/* see wine/mac_sync.h for how the objects work */
++
++static struct mac_sync_memory *memory;
++
++BOOL mac_sync_init( int fd )
++{
++    memory = mmap( NULL, sizeof(*memory), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++    return memory != MAP_FAILED;
++}
++
++/* the number of the current thread in the shared memory */
++int mac_sync_get_thread(void)
++{
++    struct thread_data *data = get_thread_data();
++
++    if (data->alert_fd < 0)
++    {
++        SERVER_START_REQ( get_inproc_alert_fd )
++        {
++            if (!wine_server_call( req )) data->alert_fd = reply->handle;
++        }
++        SERVER_END_REQ;
++        assert( data->alert_fd > 0 );
++    }
++    return data->alert_fd;
++}
++
++static inline struct mac_sync_thread *current_thread(void)
++{
++    return &memory->thread[mac_sync_get_thread()];
++}
++
++static inline struct mac_sync_object *get_object( inproc_obj obj )
++{
++    return &memory->object[(unsigned int)obj];
++}
++
++/* The current thread is about to be suspended or to die, or goes on after it was suspended.
++ * Called in signal handlers, whatever the thread was doing. */
++void mac_sync_set_away( BOOL away )
++{
++    struct thread_data *data = get_thread_data();
++
++    if (!memory || data->alert_fd < 0) return;  /* it never used an object */
++    if (away) mac_sync_leave( memory, &memory->thread[data->alert_fd] );
++    else mac_store( &memory->thread[data->alert_fd].away, 0 );
++}
++
++/* to be called after the object was written into the thread's data */
++static inline BOOL is_object_valid( inproc_obj obj )
++{
++    return mac_load( &get_object( obj )->generation ) == obj >> 32;
++}
++
++/* keep the server from reusing an object while it's being signaled */
++static struct mac_sync_object *grab_object( struct mac_sync_thread *thread, inproc_obj obj )
++{
++    mac_store( &thread->signals, (unsigned int)obj );
++    if (is_object_valid( obj )) return get_object( obj );
++    mac_store( &thread->signals, 0 );
++    return NULL;
++}
++
++static inline void release_object( struct mac_sync_thread *thread )
++{
++    mac_store( &thread->signals, 0 );
++}
++
++/* Keep the server from reusing the one object that a wait is about to start on.
++ * Every wait does that for itself, this is for what comes before one. */
++NTSTATUS mac_hold_obj( inproc_obj obj )
++{
++    struct mac_sync_thread *thread = current_thread();
++
++    mac_store( &thread->waits[0], (unsigned int)obj );
++    if (is_object_valid( obj )) return STATUS_SUCCESS;
++    mac_store( &thread->waits[0], 0 );
++    return STATUS_INVALID_HANDLE;
++}
++
++void mac_drop_obj(void)
++{
++    mac_store( &current_thread()->waits[0], 0 );
++}
++
++NTSTATUS mac_release_semaphore_obj( inproc_obj obj, ULONG count, ULONG *prev_count )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *sem;
++    NTSTATUS ret = STATUS_SUCCESS;
++    unsigned int prev;
++
++    if (!(sem = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++
++    prev = mac_load( &sem->state );
++    do
++    {
++        if (prev + count < prev || prev + count > sem->info)
++        {
++            ret = STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++            break;
++        }
++    } while (!mac_cas( &sem->state, &prev, prev + count ));
++
++    if (!ret)
++    {
++        if (count) mac_sync_wake( memory, obj, count );
++        if (prev_count) *prev_count = prev;
++    }
++    release_object( thread );
++    return ret;
++}
++
++NTSTATUS mac_query_semaphore_obj( inproc_obj obj, SEMAPHORE_BASIC_INFORMATION *info )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *sem;
++
++    if (!(sem = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++    info->CurrentCount = mac_load( &sem->state );
++    info->MaximumCount = sem->info;
++    release_object( thread );
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS mac_set_event_obj( inproc_obj obj, LONG *prev_state )
++{
++    struct mac_sync_thread *thread = current_thread();
++    unsigned int prev;
++
++    if (!grab_object( thread, obj )) return STATUS_INVALID_HANDLE;
++    prev = mac_sync_set_event( memory, obj, 1 );
++    release_object( thread );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS mac_reset_event_obj( inproc_obj obj, LONG *prev_state )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *event;
++    unsigned int prev;
++
++    if (!(event = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++    prev = mac_exchange( &event->state, 0 );
++    release_object( thread );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static BOOL has_waiters( struct mac_sync_object *object )
++{
++    unsigned int i;
++
++    if (mac_load( &object->sleepers ) || mac_load( &object->crowded )) return TRUE;
++    for (i = 0; i < ARRAY_SIZE( object->waiters ); i++) if (mac_load( &object->waiters[i] )) return TRUE;
++    return FALSE;
++}
++
++NTSTATUS mac_pulse_event_obj( inproc_obj obj, LONG *prev_state )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *event;
++    unsigned int i, prev;
++
++    if (!(event = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++
++    if (event->info)
++    {
++        prev = mac_sync_set_event( memory, obj, 0 );
++    }
++    else if (!has_waiters( event )) prev = mac_exchange( &event->state, 0 );
++    else
++    {
++        /* give one of them a moment to take it */
++        prev = mac_sync_set_event( memory, obj, 1 );
++        for (i = 0; i < 100 && mac_load( &event->state ); i++) sched_yield();
++        mac_store( &event->state, 0 );
++    }
++    release_object( thread );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS mac_query_event_obj( inproc_obj obj, EVENT_BASIC_INFORMATION *info )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *event;
++
++    if (!(event = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++    info->EventType = event->info ? NotificationEvent : SynchronizationEvent;
++    info->EventState = mac_load( &event->state );
++    release_object( thread );
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS mac_release_mutex_obj( inproc_obj obj, LONG *prev_count )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *mutex;
++    NTSTATUS ret = STATUS_SUCCESS;
++
++    if (!(mutex = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++    if (mac_load( &mutex->state ) == GetCurrentThreadId())
++    {
++        if (prev_count) *prev_count = 1 - mutex->info;
++        if (!mac_add( &mutex->info, -1 ))
++        {
++            mac_store( &mutex->state, 0 );
++            mac_sync_wake( memory, obj, 1 );
++        }
++    }
++    else ret = STATUS_MUTANT_NOT_OWNED;
++    release_object( thread );
++    return ret;
++}
++
++NTSTATUS mac_query_mutex_obj( inproc_obj obj, MUTANT_BASIC_INFORMATION *info )
++{
++    struct mac_sync_thread *thread = current_thread();
++    struct mac_sync_object *mutex;
++    unsigned int owner, count;
++
++    if (!(mutex = grab_object( thread, obj ))) return STATUS_INVALID_HANDLE;
++    do
++    {
++        owner = mac_load( &mutex->state );
++        count = mac_load( &mutex->info );
++    } while (owner != mac_load( &mutex->state ));
++    release_object( thread );
++
++    if (!owner || owner == MAC_SYNC_ABANDONED) count = 0;
++    else if (!count) count = 1;  /* the owner is about to set it */
++    info->AbandonedState = (owner == MAC_SYNC_ABANDONED);
++    info->OwnedByCaller = (owner == GetCurrentThreadId());
++    info->CurrentCount = 1 - count;
++    return STATUS_SUCCESS;
++}
++
++static BOOL is_signaled( struct mac_sync_object *object, unsigned int tid )
++{
++    if (mac_sync_is_signaled( object )) return TRUE;
++    return object->type == INPROC_SYNC_MUTEX && mac_load( &object->state ) == tid && object->info != ~0u;
++}
++
++/* take the object if it is signaled; returns its previous state, or -1 if it isn't */
++static LONGLONG try_acquire( struct mac_sync_object *object, unsigned int tid )
++{
++    unsigned int state = mac_load( &object->state );
++
++    switch (object->type)
++    {
++    case INPROC_SYNC_SEMAPHORE:
++        while (state) if (mac_cas( &object->state, &state, state - 1 )) return state;
++        return -1;
++
++    case INPROC_SYNC_MUTEX:
++        if (state == tid)
++        {
++            if (object->info == ~0u) return -1;
++            mac_add( &object->info, 1 );
++            return state;
++        }
++        while (!state || state == MAC_SYNC_ABANDONED)
++        {
++            if (!mac_cas( &object->state, &state, tid )) continue;
++            mac_store( &object->info, 1 );
++            return state;
++        }
++        return -1;
++
++    default:  /* events */
++        if (!state) return -1;
++        if (object->info || mac_cas( &object->state, &state, 0 )) return state;
++        return -1;
++    }
++}
++
++/* put back what try_acquire took */
++static void undo_acquire( inproc_obj obj, unsigned int prev )
++{
++    struct mac_sync_object *object = get_object( obj );
++
++    switch (object->type)
++    {
++    case INPROC_SYNC_SEMAPHORE:
++        mac_add( &object->state, 1 );
++        mac_sync_wake( memory, obj, 1 );
++        break;
++
++    case INPROC_SYNC_MUTEX:
++        if (mac_add( &object->info, -1 )) break;
++        mac_store( &object->state, prev );
++        mac_sync_wake( memory, obj, 1 );
++        break;
++
++    default:
++        if (!object->info) mac_sync_set_event( memory, obj, 1 );
++        break;
++    }
++}
++
++struct wait_info
++{
++    struct mac_sync_thread *thread;
++    unsigned int            tid;
++    unsigned int            count;
++    BOOL                    all;
++    BOOL                    alertable;
++    ULONGLONG               end;                          /* in ns of uptime, 0 to only look, ~0 for ever */
++    const inproc_obj       *objs;
++    unsigned int            sets[MAXIMUM_WAIT_OBJECTS];   /* how often it had been set when the wait started */
++    unsigned char           order[MAXIMUM_WAIT_OBJECTS];  /* same order for everyone who waits for all */
++};
++
++static inline unsigned int get_sets( struct mac_sync_object *object )
++{
++    return mac_load( &object->changes ) / MAC_SYNC_SET;
++}
++
++static NTSTATUS try_wait_any( const struct wait_info *wait )
++{
++    unsigned int i;
++
++    for (i = 0; i < wait->count; i++)
++    {
++        struct mac_sync_object *object = get_object( wait->objs[i] );
++        LONGLONG prev = try_acquire( object, wait->tid );
++
++        if (prev < 0 && get_sets( object ) == wait->sets[i]) continue;
++        if (prev == MAC_SYNC_ABANDONED && object->type == INPROC_SYNC_MUTEX) return STATUS_ABANDONED + i;
++        return i;
++    }
++    return STATUS_PENDING;
++}
++
++static NTSTATUS try_wait_all( const struct wait_info *wait )
++{
++    LONGLONG prev[MAXIMUM_WAIT_OBJECTS];
++    NTSTATUS ret = STATUS_SUCCESS;
++    sigset_t sigset;
++    unsigned int i;
++
++    for (i = 0; i < wait->count; i++)
++        if (!is_signaled( get_object( wait->objs[i] ), wait->tid )) return STATUS_PENDING;
++
++    /* a thread that is suspended or killed must have taken all of them or none */
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    for (i = 0; i < wait->count; i++)
++    {
++        inproc_obj obj = wait->objs[wait->order[i]];
++
++        if ((prev[i] = try_acquire( get_object( obj ), wait->tid )) < 0)
++        {
++            while (i--) undo_acquire( wait->objs[wait->order[i]], prev[i] );
++            ret = STATUS_PENDING;
++            break;
++        }
++        if (prev[i] == MAC_SYNC_ABANDONED && get_object( obj )->type == INPROC_SYNC_MUTEX) ret = STATUS_ABANDONED;
++    }
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++    return ret;
++}
++
++/* objects first, then the alert */
++static NTSTATUS try_wait( const struct wait_info *wait )
++{
++    NTSTATUS ret = wait->all ? try_wait_all( wait ) : try_wait_any( wait );
++
++    if (ret == STATUS_PENDING && wait->alertable && mac_load( &wait->thread->alert )) return STATUS_USER_APC;
++    return ret;
++}
++
++/* sleep while the value is unchanged; returns FALSE if it's too late for that */
++static BOOL sleep_on( void *addr, uint64_t value, size_t size, ULONGLONG end )
++{
++    ULONGLONG now, left;
++
++    if (end == ~(ULONGLONG)0) os_sync_wait_on_address( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED );
++    else
++    {
++        if ((now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW )) >= end) return FALSE;
++        /* macOS wakes late, by up to a third of a short time. Asking for less and looking
++         * again, a few times over, ends on time; the caller does the looking. */
++        left = end - now;
++        if (left < 100000000 && left > 50000) left -= left / 4;
++        os_sync_wait_on_address_with_timeout( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                              OS_CLOCK_MACH_ABSOLUTE_TIME, left );
++    }
++    /* all errors, interrupted and timed out included, make the caller look again */
++    return TRUE;
++}
++
++/* Putting a thread to sleep and waking it takes about 3 us each, and some threads hand work
++ * to each other far faster than that. So a thread keeps looking for a moment before it goes
++ * to sleep, if waits for that object were short lately. Waits that are long never do it. */
++#define QUICK_WAIT_NS  5000
++#define QUICK_MAX      8
++
++static BOOL look_for_change( unsigned int *addr, unsigned int value )
++{
++    ULONGLONG end = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) + QUICK_WAIT_NS;
++
++    do
++    {
++        if (__builtin_arm_ldaex( addr ) != value)
++        {
++            __builtin_arm_clrex();
++            return TRUE;
++        }
++        __builtin_arm_wfe();  /* until somebody writes there, or for about a microsecond */
++    } while (clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) < end);
++
++    return mac_load( addr ) != value;
++}
++
++/* these numbers are only a hint, it doesn't matter when two threads change one at the same time */
++static void update_quick( unsigned int *quick, BOOL was_quick )
++{
++    unsigned int val = *(volatile unsigned int *)quick;
++
++    if (was_quick && val < QUICK_MAX) *(volatile unsigned int *)quick = val + 1;
++    else if (!was_quick && val) *(volatile unsigned int *)quick = val - 1;
++}
++
++static NTSTATUS wait_single( const struct wait_info *wait )
++{
++    struct mac_sync_object *object = get_object( wait->objs[0] );
++    ULONGLONG start;
++    NTSTATUS ret;
++    uint64_t word;
++
++    /* only one thread at a time, the others would take it from each other */
++    if (object->quick && !mac_load( &object->sleepers ))
++    {
++        unsigned int state = mac_load( &object->state );
++
++        if ((ret = try_wait( wait )) != STATUS_PENDING) return ret;
++        if (look_for_change( &object->state, state ) && (ret = try_wait( wait )) != STATUS_PENDING)
++        {
++            update_quick( &object->quick, TRUE );
++            return ret;
++        }
++        update_quick( &object->quick, FALSE );
++    }
++
++    start = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
++    if (wait->alertable) mac_store( &wait->thread->alertable, (unsigned int)wait->objs[0] );
++    mac_add( &object->sleepers, 1 );
++    for (;;)
++    {
++        word = mac_load( &object->word );
++        if ((ret = try_wait( wait )) != STATUS_PENDING) break;
++        if (sleep_on( &object->word, word, sizeof(object->word), wait->end )) continue;
++        ret = STATUS_TIMEOUT;
++        break;
++    }
++    mac_add( &object->sleepers, -1 );
++    if (wait->alertable) mac_store( &wait->thread->alertable, 0 );
++    if (ret != STATUS_TIMEOUT && clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) - start < 2 * QUICK_WAIT_NS)
++        update_quick( &object->quick, TRUE );
++    return ret;
++}
++
++static NTSTATUS wait_multiple( const struct wait_info *wait )
++{
++    static const unsigned int nb_waiters = ARRAY_SIZE( memory->object[0].waiters );
++    unsigned short self = (wait->thread - memory->thread) | (wait->all ? MAC_SYNC_WAIT_ALL : 0);
++    unsigned char entry[MAXIMUM_WAIT_OBJECTS];  /* our entry in the object's waiters, nb_waiters if we have none */
++    BOOLEAN woken[MAXIMUM_WAIT_OBJECTS];        /* somebody may have counted on us to take the object */
++    struct mac_sync_thread *thread = wait->thread;
++    ULONGLONG start = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
++    BOOL look = thread->quick;
++    unsigned int i, j, wake;
++    NTSTATUS ret;
++
++    memset( entry, nb_waiters, wait->count );
++    memset( woken, FALSE, wait->count );
++
++    for (;;)
++    {
++        wake = mac_load( &thread->wake );
++
++        for (i = 0; i < wait->count; i++)
++        {
++            struct mac_sync_object *object = get_object( wait->objs[i] );
++
++            if (entry[i] < nb_waiters)
++            {
++                if (mac_load( &object->waiters[entry[i]] ) == self) continue;
++                woken[i] = TRUE;
++            }
++            for (j = 0; j < nb_waiters; j++)
++            {
++                unsigned short waiter = mac_load( &object->waiters[j] );
++                if (!waiter && mac_cas( &object->waiters[j], &waiter, self )) break;
++            }
++            if ((entry[i] = j) < nb_waiters) continue;
++            __atomic_fetch_or( &object->crowded, wait->all ? 2 : 1, __ATOMIC_SEQ_CST );
++            woken[i] = TRUE;
++        }
++
++        if ((ret = try_wait( wait )) != STATUS_PENDING) break;
++
++        if (look)
++        {
++            look = FALSE;
++            if (look_for_change( &thread->wake, wake )) continue;
++            update_quick( &thread->quick, FALSE );
++            start = 0;
++        }
++
++        mac_store( &thread->asleep, 1 );
++        if (!sleep_on( &thread->wake, wake, sizeof(thread->wake), wait->end )) ret = STATUS_TIMEOUT;
++        mac_store( &thread->asleep, 0 );
++        if (ret == STATUS_TIMEOUT) break;
++    }
++
++    if (ret != STATUS_TIMEOUT && clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) - start < 2 * QUICK_WAIT_NS)
++        update_quick( &thread->quick, TRUE );
++
++    for (i = 0; i < wait->count; i++)
++    {
++        struct mac_sync_object *object = get_object( wait->objs[i] );
++        unsigned short waiter = self;
++
++        if (entry[i] < nb_waiters && !mac_cas( &object->waiters[entry[i]], &waiter, 0 )) woken[i] = TRUE;
++        if (!woken[i] || wait->all || ret == i || ret == STATUS_ABANDONED + i) continue;
++        /* we didn't take this one, so it's somebody else's */
++        if (is_signaled( object, 0 )) mac_sync_wake( memory, wait->objs[i], 1 );
++    }
++    return ret;
++}
++
++static NTSTATUS do_wait( struct wait_info *wait )
++{
++    struct mac_sync_thread *thread = wait->thread;
++    NTSTATUS ret = STATUS_PENDING;
++    unsigned int i, j, held;
++
++    held = (thread->waits[0] != 0);  /* by mac_hold_obj() */
++    for (i = held; i < wait->count; i++) mac_store( &thread->waits[i], (unsigned int)wait->objs[i] );
++    for (i = held; i < wait->count; i++) if (!is_object_valid( wait->objs[i] )) ret = STATUS_INVALID_HANDLE;
++    for (i = 0; i < wait->count; i++) wait->sets[i] = get_sets( get_object( wait->objs[i] ));
++
++    if (wait->all)
++    {
++        for (i = 0; i < wait->count; i++)
++        {
++            for (j = i; j && (unsigned int)wait->objs[wait->order[j - 1]] > (unsigned int)wait->objs[i]; j--)
++                wait->order[j] = wait->order[j - 1];
++            wait->order[j] = i;
++        }
++    }
++
++    if (ret == STATUS_PENDING) ret = try_wait( wait );
++    if (ret == STATUS_PENDING)
++    {
++        if (!wait->end) ret = STATUS_TIMEOUT;
++        else if (wait->count == 1) ret = wait_single( wait );
++        else ret = wait_multiple( wait );
++    }
++
++    for (i = wait->count; i; i--) mac_store( &thread->waits[i - 1], 0 );
++    return ret;
++}
++
++NTSTATUS mac_wait_objs( int device, DWORD count, const inproc_obj *objs, WAIT_TYPE type,
++                        int alert, const LARGE_INTEGER *timeout )
++{
++    static const LARGE_INTEGER zero;
++    struct wait_info wait;
++    NTSTATUS ret;
++
++    wait.thread    = current_thread();
++    wait.tid       = GetCurrentThreadId();
++    wait.count     = count;
++    wait.all       = (type == WaitAll && count > 1);
++    wait.alertable = (alert != 0);
++    wait.objs      = objs;
++
++    if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE) wait.end = ~(ULONGLONG)0;
++    else if (!timeout->QuadPart) wait.end = 0;
++    else
++    {
++        LONGLONG ticks = -timeout->QuadPart;
++        LARGE_INTEGER now;
++
++        if (ticks < 0)
++        {
++            NtQuerySystemTime( &now );
++            ticks = max( 0, timeout->QuadPart - now.QuadPart );
++        }
++        if (!ticks) wait.end = 0;
++        else if (ticks > MAXLONGLONG / 100) wait.end = ~(ULONGLONG)0;
++        else wait.end = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) + ticks * 100;
++    }
++
++    for (;;)
++    {
++        if ((ret = do_wait( &wait )) != STATUS_USER_APC) return ret;
++        ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
++        if (ret == STATUS_USER_APC) return ret;
++        /* the APC was cancelled before we got to it */
++    }
++}
++
++#endif  /* __APPLE__ */
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -99,6 +99,11 @@
+     return event;
+ }
+ 
++struct inproc_sync *create_inproc_alert_sync(void)
++{
++    return create_inproc_internal_sync( 1, 0 );
++}
++
+ struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
+ {
+     struct ntsync_event_args args = {.signaled = signaled, .manual = manual};
+@@ -220,9 +225,321 @@
+     }
+ 
+     release_object( sync );
++    return fd;
++}
++
++#elif defined(__APPLE__)
++
++#include <stdlib.h>
++#include <string.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/mman.h>
++
++#include "wine/mac_sync.h"
++
++/* see wine/mac_sync.h for how the objects work */
++
++static struct mac_sync_memory *memory;
++
++static int create_memory(void)
++{
++    const char *env = getenv( "WINE_INPROC_SYNC" );
++    char name[32];
++    int fd;
++
++    if (env && !atoi( env )) return -1;
++
++    snprintf( name, sizeof(name), "/wine-sync-%d", (int)getpid() );
++    if ((fd = shm_open( name, O_RDWR | O_CREAT | O_EXCL, 0600 )) == -1)
++    {
++        perror( "wineserver: shm_open" );
++        return -1;
++    }
++    shm_unlink( name );
++
++    /* pages that are never touched cost nothing */
++    if (!ftruncate( fd, sizeof(*memory) ))
++    {
++        memory = mmap( NULL, sizeof(*memory), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++        if (memory != MAP_FAILED) return fd;
++    }
++    perror( "wineserver: shared memory for synchronization objects" );
++    memory = NULL;
++    close( fd );
++    return -1;
++}
++
++int get_inproc_device_fd(void)
++{
++    static int fd = -2;
++    if (fd == -2) fd = create_memory();
+     return fd;
++}
++
++struct inproc_sync
++{
++    struct object          obj;    /* object header */
++    enum inproc_sync_type  type;   /* INPROC_SYNC_UNKNOWN for a thread's alert */
++    unsigned int           index;  /* in the shared objects, or threads for an alert */
++    struct list            entry;
++};
++
++static struct list inproc_mutexes = LIST_INIT( inproc_mutexes );
++
++static void inproc_sync_dump( struct object *obj, int verbose );
++static int inproc_sync_signal( struct object *obj, unsigned int access, int signal );
++static void inproc_sync_destroy( struct object *obj );
++
++static const struct object_ops inproc_sync_ops =
++{
++    .size    = sizeof(struct inproc_sync),
++    .type    = &no_type,
++    .dump    = inproc_sync_dump,
++    .signal  = inproc_sync_signal,
++    .destroy = inproc_sync_destroy,
++};
++
++/* objects that can be used again, and destroyed ones that a thread may still be using */
++static unsigned int free_objects[MAC_SYNC_OBJECTS], free_count;
++static unsigned int dead_objects[MAC_SYNC_OBJECTS], dead_count;
++static unsigned int dead_limit = 1024;  /* look through the dead ones when there are this many */
++
++static void reclaim_objects(void)
++{
++    static unsigned int in_use[MAC_SYNC_OBJECTS], round;
++    unsigned int i, j, index, count, threads = memory->threads;
++
++    round++;
++    for (i = 1; i < threads; i++)
++    {
++        struct mac_sync_thread *thread = &memory->thread[i];
++
++        if ((index = mac_load( &thread->signals )) < MAC_SYNC_OBJECTS) in_use[index] = round;
++        for (j = 0; j < ARRAY_SIZE(thread->waits) && (index = mac_load( &thread->waits[j] )); j++)
++            if (index < MAC_SYNC_OBJECTS) in_use[index] = round;
++    }
++    for (i = count = 0; i < dead_count; i++)
++    {
++        index = dead_objects[i];
++        if (in_use[index] == round) dead_objects[count++] = index;
++        else free_objects[free_count++] = index;
++    }
++    dead_count = count;
++    dead_limit = count + 1024;
++}
++
++static unsigned int alloc_object_index(void)
++{
++    static unsigned int next = 1;
++
++    if (!free_count && next == MAC_SYNC_OBJECTS) reclaim_objects();
++    if (free_count) return free_objects[--free_count];
++    if (next < MAC_SYNC_OBJECTS) return next++;
++    return 0;
++}
++
++static void free_object_index( unsigned int index )
++{
++    /* from here on a thread that comes with the old generation is turned away */
++    mac_add( &memory->object[index].generation, 1 );
++    dead_objects[dead_count++] = index;
++    if (dead_count >= dead_limit) reclaim_objects();
++}
++
++/* Threads are reused in the order they ended, and not right away: a killed
++ * thread may run for a moment longer. */
++static unsigned short dead_threads[MAC_SYNC_THREADS];
++static unsigned int dead_threads_head, dead_threads_tail;
++
++static unsigned int alloc_thread_index(void)
++{
++    unsigned int index, next = max( memory->threads, 1 );
++    struct mac_sync_thread *thread;
++
++    if (dead_threads_tail - dead_threads_head < 1024 && next < MAC_SYNC_THREADS)
++    {
++        mac_store( &memory->threads, next + 1 );
++        return next;
++    }
++    if (dead_threads_head == dead_threads_tail) return 0;
++    index = dead_threads[dead_threads_head++ % MAC_SYNC_THREADS];
++
++    /* what the last one was doing when it was killed */
++    thread = &memory->thread[index];
++    mac_store( &thread->alert, 0 );
++    mac_store( &thread->asleep, 0 );
++    mac_store( &thread->alertable, 0 );
++    mac_store( &thread->signals, 0 );
++    mac_store( &thread->quick, 0 );
++    for (unsigned int i = ARRAY_SIZE(thread->waits); i; i--) mac_store( &thread->waits[i - 1], 0 );
++    mac_store( &thread->away, 0 );
++    return index;
++}
++
++static void free_thread_index( unsigned int index )
++{
++    /* it does this itself, unless its whole process was killed */
++    mac_sync_leave( memory, &memory->thread[index] );
++    dead_threads[dead_threads_tail++ % MAC_SYNC_THREADS] = index;
++}
++
++int get_inproc_sync_fd( struct inproc_sync *sync )
++{
++    if (!sync) return -1;
++    return sync->index;
+ }
+ 
++static struct inproc_sync *create_inproc_sync( enum inproc_sync_type type, unsigned int state, unsigned int info )
++{
++    struct mac_sync_object *object;
++    struct inproc_sync *sync;
++
++    if (!(sync = alloc_object( &inproc_sync_ops ))) return NULL;
++    sync->type = type;
++    list_init( &sync->entry );
++
++    if (!(sync->index = (type == INPROC_SYNC_UNKNOWN) ? alloc_thread_index() : alloc_object_index()))
++    {
++        set_error( STATUS_INSUFFICIENT_RESOURCES );
++        release_object( sync );
++        return NULL;
++    }
++    if (type == INPROC_SYNC_UNKNOWN) return sync;
++
++    object = &memory->object[sync->index];
++    mac_store( &object->state, state );
++    mac_store( &object->info, info );
++    mac_store( &object->type, type );
++    mac_store( &object->sleepers, 0 );
++    mac_store( &object->crowded, 0 );
++    mac_store( &object->quick, 0 );
++    for (unsigned int i = 0; i < ARRAY_SIZE(object->waiters); i++) mac_store( &object->waiters[i], 0 );
++    return sync;
++}
++
++struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
++{
++    return create_inproc_sync( INPROC_SYNC_INTERNAL, !!signaled, !!manual );
++}
++
++struct inproc_sync *create_inproc_alert_sync(void)
++{
++    return create_inproc_sync( INPROC_SYNC_UNKNOWN, 0, 0 );
++}
++
++struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
++{
++    return create_inproc_sync( INPROC_SYNC_EVENT, !!signaled, !!manual );
++}
++
++struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int count )
++{
++    struct inproc_sync *mutex = create_inproc_sync( INPROC_SYNC_MUTEX, owner, count );
++
++    if (mutex) list_add_tail( &inproc_mutexes, &mutex->entry );
++    return mutex;
++}
++
++struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max )
++{
++    return create_inproc_sync( INPROC_SYNC_SEMAPHORE, initial, max );
++}
++
++static void inproc_sync_dump( struct object *obj, int verbose )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    assert( obj->ops == &inproc_sync_ops );
++    fprintf( stderr, "Inproc sync type=%d, index=%u\n", sync->type, sync->index );
++}
++
++void signal_inproc_sync( struct inproc_sync *sync )
++{
++    struct mac_sync_thread *thread;
++    unsigned int index;
++
++    if (debug_level) fprintf( stderr, "set_inproc_event %u\n", sync->index );
++    if (sync->type != INPROC_SYNC_UNKNOWN)
++    {
++        mac_sync_set_event( memory, sync->index, 1 );
++        return;
++    }
++
++    thread = &memory->thread[sync->index];
++    mac_store( &thread->alert, 1 );
++    if ((index = mac_load( &thread->alertable )) && index < MAC_SYNC_OBJECTS)
++        mac_sync_wake_alertable( &memory->object[index] );
++    mac_sync_wake_thread( thread );
++}
++
++void reset_inproc_sync( struct inproc_sync *sync )
++{
++    if (debug_level) fprintf( stderr, "reset_inproc_event %u\n", sync->index );
++    if (sync->type != INPROC_SYNC_UNKNOWN) mac_store( &memory->object[sync->index].state, 0 );
++    else mac_store( &memory->thread[sync->index].alert, 0 );
++}
++
++static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    assert( obj->ops == &inproc_sync_ops );
++
++    assert( sync->type == INPROC_SYNC_INTERNAL || sync->type == INPROC_SYNC_EVENT ); /* never called for mutex / semaphore */
++    assert( signal == 0 || signal == 1 ); /* never called from signal_object */
++
++    if (signal) signal_inproc_sync( sync );
++    else reset_inproc_sync( sync );
++    return 1;
++}
++
++static void inproc_sync_destroy( struct object *obj )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    assert( obj->ops == &inproc_sync_ops );
++    list_remove( &sync->entry );
++    if (!sync->index) return;
++    if (sync->type == INPROC_SYNC_UNKNOWN) free_thread_index( sync->index );
++    else free_object_index( sync->index );
++}
++
++static void abandon_mutex( unsigned int index, thread_id_t tid )
++{
++    struct mac_sync_object *object = &memory->object[index];
++    unsigned int owner = tid;
++
++    if (mac_load( &object->state ) != owner) return;
++    mac_store( &object->info, 0 );
++    if (mac_cas( &object->state, &owner, MAC_SYNC_ABANDONED )) mac_sync_wake( memory, index, 1 );
++}
++
++void abandon_inproc_mutexes( thread_id_t tid )
++{
++    struct inproc_sync *mutex;
++
++    LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct inproc_sync, entry ) abandon_mutex( mutex->index, tid );
++
++    /* somebody can still be waiting for one whose last handle is closed */
++    for (unsigned int i = 0; i < dead_count; i++)
++        if (memory->object[dead_objects[i]].type == INPROC_SYNC_MUTEX) abandon_mutex( dead_objects[i], tid );
++}
++
++static unsigned __int64 get_obj_inproc_sync( struct object *obj, int *type )
++{
++    unsigned __int64 ret = 0;
++    struct object *sync;
++
++    if (!(sync = get_obj_sync( obj ))) return 0;
++    if (sync->ops == &inproc_sync_ops)
++    {
++        struct inproc_sync *inproc = (struct inproc_sync *)sync;
++        *type = inproc->type;
++        ret = ((unsigned __int64)mac_load( &memory->object[inproc->index].generation ) << 32) | inproc->index;
++    }
++
++    release_object( sync );
++    return ret;
++}
++
+ #else /* NTSYNC_IOC_EVENT_READ */
+ 
+ int get_inproc_device_fd(void)
+@@ -240,6 +557,11 @@
+     return NULL;
+ }
+ 
++struct inproc_sync *create_inproc_alert_sync(void)
++{
++    return NULL;
++}
++
+ struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
+ {
+     return NULL;
+@@ -277,14 +599,20 @@
+ DECL_HANDLER(get_inproc_sync_fd)
+ {
+     struct object *obj;
++#ifndef __APPLE__
+     int fd;
++#endif
+ 
+     if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
+ 
+     reply->access = get_handle_access( current->process, req->handle );
+ 
++#ifdef __APPLE__
++    if (!(reply->object = get_obj_inproc_sync( obj, &reply->type ))) set_error( STATUS_NOT_IMPLEMENTED );
++#else
+     if ((fd = get_obj_inproc_sync( obj, &reply->type )) < 0) set_error( STATUS_NOT_IMPLEMENTED );
+     else send_client_fd( current->process, fd, req->handle );
++#endif
+ 
+     release_object( obj );
+ }
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -63,6 +63,7 @@
+ 	unix/signal_i386.c \
+ 	unix/signal_x86_64.c \
+ 	unix/socket.c \
++	unix/mac_sync.c \
+ 	unix/sync.c \
+ 	unix/syscall.c \
+ 	unix/system.c \
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1135,6 +1135,7 @@
+ 	wine/itss.idl \
+ 	wine/list.h \
+ 	wine/lsass.idl \
++	wine/mac_sync.h \
+ 	wine/mfinternal.idl \
+ 	wine/mmsystem16.h \
+ 	wine/mscvpdb.h \
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1784,6 +1784,9 @@
+             {
+                 inproc_device_fd = wine_server_receive_fd( &handle );
+                 assert( handle == reply->inproc_device );
++#ifdef __APPLE__
++                if (!mac_sync_init( inproc_device_fd )) server_protocol_perror( "mmap of the synchronization objects" );
++#endif
+             }
+         }
+     }
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -449,6 +449,19 @@
+     if (errno == ETIMEDOUT) return STATUS_TIMEOUT;
+     return errno_to_status( errno );
+ }
++
++#elif defined(__APPLE__)
++
++#define linux_release_semaphore_obj mac_release_semaphore_obj
++#define linux_query_semaphore_obj   mac_query_semaphore_obj
++#define linux_set_event_obj         mac_set_event_obj
++#define linux_reset_event_obj       mac_reset_event_obj
++#define linux_pulse_event_obj       mac_pulse_event_obj
++#define linux_query_event_obj       mac_query_event_obj
++#define linux_release_mutex_obj     mac_release_mutex_obj
++#define linux_query_mutex_obj       mac_query_mutex_obj
++#define linux_wait_objs             mac_wait_objs
++#define get_inproc_alert_fd         mac_sync_get_thread
+ 
+ #else /* NTSYNC_IOC_EVENT_READ */
+ 
+@@ -537,7 +550,7 @@
+ struct inproc_sync
+ {
+     LONG           refcount;  /* reference count of the sync object */
+-    int            fd;        /* unix file descriptor */
++    inproc_obj     fd;        /* unix file descriptor, or object in the shared memory on macOS */
+     unsigned int   access;    /* handle access rights */
+     unsigned short type;      /* enum inproc_sync_type as short to save space */
+     unsigned short closed;    /* fd has been closed but sync is still referenced */
+@@ -581,7 +594,7 @@
+         if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
+         else
+         {
+-            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
++            static const size_t size = 65536;  /* whole pages, which the entries need not fill */
+             void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+             if (ptr == MAP_FAILED) return sync;
+             inproc_sync_cache[entry] = ptr;
+@@ -631,11 +644,17 @@
+ {
+     /* save the fd now; as soon as the refcount hits 0 we cannot
+      * access the cache anymore */
++#ifdef __APPLE__
++    LONG ref = InterlockedDecrement( &sync->refcount );
++
++    assert( ref >= 0 );
++#else
+     int fd = sync->fd;
+     LONG ref = InterlockedDecrement( &sync->refcount );
+ 
+     assert( ref >= 0 );
+     if (!ref) close( fd );
++#endif
+ }
+ 
+ static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
+@@ -674,10 +693,14 @@
+         req->handle = wine_server_obj_handle( handle );
+         if (!(ret = wine_server_call( req )))
+         {
+-            obj_handle_t fd_handle;
+             sync->refcount = 1;
++#ifdef __APPLE__
++            sync->fd = reply->object;
++#else
++            obj_handle_t fd_handle;
+             sync->fd = wine_server_receive_fd( &fd_handle );
+             assert( wine_server_ptr_handle(fd_handle) == handle );
++#endif
+             sync->access = reply->access;
+             sync->type = reply->type;
+             sync->closed = 0;
+@@ -870,6 +893,7 @@
+     return ret;
+ }
+ 
++#ifndef __APPLE__
+ static int get_inproc_alert_fd(void)
+ {
+     struct thread_data *data = get_thread_data();
+@@ -896,12 +920,14 @@
+ 
+     return fd;
+ }
++#endif
+ 
+ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                              BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+     struct inproc_sync *syncs[64], stack[ARRAY_SIZE(syncs)];
+-    int objs[ARRAY_SIZE(syncs)], alert_fd = 0;
++    inproc_obj objs[ARRAY_SIZE(syncs)];
++    int alert_fd = 0;
+     NTSTATUS ret;
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+@@ -939,6 +965,14 @@
+ 
+     if ((ret = get_inproc_sync( wait, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack_wait, &wait_sync ))) goto done;
+ 
++#ifdef __APPLE__
++    if ((ret = mac_hold_obj( wait_sync->fd )))
++    {
++        release_inproc_sync( wait_sync );
++        goto done;
++    }
++#endif
++
+     switch (signal_sync->type)
+     {
+     case INPROC_SYNC_EVENT:     ret = linux_set_event_obj( signal_sync->fd, NULL ); break;
+@@ -952,6 +986,9 @@
+         if (alertable) alert_fd = get_inproc_alert_fd();
+         ret = linux_wait_objs( inproc_device_fd, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
+     }
++#ifdef __APPLE__
++    else mac_drop_obj();
++#endif
+ 
+     release_inproc_sync( wait_sync );
+ done:
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1140,7 +1140,9 @@
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
+     struct thread_data *data = get_thread_data();
++#ifndef __APPLE__
+     close( data->alert_fd );
++#endif
+     close( data->wait_fd[0] );
+     close( data->wait_fd[1] );
+     close( data->reply_fd );
+@@ -1540,6 +1542,9 @@
+ void abort_thread( int status )
+ {
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++#ifdef __APPLE__
++    mac_sync_set_away( TRUE );
++#endif
+     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+     pthread_exit_wrapper( status );
+ }
+@@ -1599,8 +1604,14 @@
+     struct context_data server_contexts[2];
+ 
+     contexts_to_server( server_contexts, context );
++#ifdef __APPLE__
++    mac_sync_set_away( TRUE );
++#endif
+     /* wait with 0 timeout, will only return once the thread is no longer suspended */
+     server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, server_contexts, NULL );
++#ifdef __APPLE__
++    mac_sync_set_away( FALSE );
++#endif
+     contexts_from_server( context, server_contexts );
+     errno = saved_errno;
+ }
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -116,7 +116,7 @@
+     int          request_fd;        /* fd for sending server requests */
+     int          reply_fd;          /* fd for receiving server replies */
+     int          wait_fd[2];        /* fd for sleeping server requests */
+-    int          alert_fd;          /* inproc sync fd for user apc alerts */
++    int          alert_fd;          /* inproc sync fd for user apc alerts, or thread in the shared memory on macOS */
+     DWORD        tid;               /* thread id */
+     BOOL         allow_writes;      /* ThreadAllowWrites flags */
+     BOOL         suspend;           /* suspend on startup */
+@@ -229,6 +229,28 @@
+ extern BOOL process_exiting;
+ extern HANDLE keyed_event;
+ extern int inproc_device_fd;
++
++#ifdef __APPLE__
++typedef UINT64 inproc_obj;  /* number of the object in the shared memory, its generation in the high part */
++
++extern BOOL mac_sync_init( int fd );
++extern int mac_sync_get_thread(void);
++extern void mac_sync_set_away( BOOL away );
++extern NTSTATUS mac_hold_obj( inproc_obj obj );
++extern void mac_drop_obj(void);
++extern NTSTATUS mac_release_semaphore_obj( inproc_obj obj, ULONG count, ULONG *prev_count );
++extern NTSTATUS mac_query_semaphore_obj( inproc_obj obj, SEMAPHORE_BASIC_INFORMATION *info );
++extern NTSTATUS mac_set_event_obj( inproc_obj obj, LONG *prev_state );
++extern NTSTATUS mac_reset_event_obj( inproc_obj obj, LONG *prev_state );
++extern NTSTATUS mac_pulse_event_obj( inproc_obj obj, LONG *prev_state );
++extern NTSTATUS mac_query_event_obj( inproc_obj obj, EVENT_BASIC_INFORMATION *info );
++extern NTSTATUS mac_release_mutex_obj( inproc_obj obj, LONG *prev_count );
++extern NTSTATUS mac_query_mutex_obj( inproc_obj obj, MUTANT_BASIC_INFORMATION *info );
++extern NTSTATUS mac_wait_objs( int device, DWORD count, const inproc_obj *objs, WAIT_TYPE type,
++                               int alert, const LARGE_INTEGER *timeout );
++#else
++typedef int inproc_obj;     /* unix file descriptor */
++#endif
+ extern timeout_t server_start_time;
+ extern sigset_t server_block_set;
+ extern pthread_mutex_t fd_cache_mutex;
+--- a/server/object.h
++++ b/server/object.h
+@@ -275,6 +275,7 @@
+ extern int get_inproc_device_fd(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern struct inproc_sync *create_inproc_internal_sync( int manual, int signaled );
++extern struct inproc_sync *create_inproc_alert_sync(void);
+ extern struct inproc_sync *create_inproc_event_sync( int manual, int signaled );
+ extern struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max );
+ extern struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int count );
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -514,7 +514,7 @@
+     }
+     if (!(thread->request_fd = create_anonymous_fd( &thread_fd_ops, fd, &thread->obj, 0 ))) goto error;
+     if (!(thread->sync = create_internal_sync( 1, 0 ))) goto error;
+-    if (get_inproc_device_fd() >= 0 && !(thread->alert_sync = create_inproc_internal_sync( 1, 0 ))) goto error;
++    if (get_inproc_device_fd() >= 0 && !(thread->alert_sync = create_inproc_alert_sync())) goto error;
+ 
+     if (process->desktop)
+     {
+@@ -2398,7 +2398,11 @@
+     if ((fd = get_inproc_sync_fd( current->alert_sync )) < 0) set_error( STATUS_INVALID_PARAMETER );
+     else
+     {
++#ifdef __APPLE__
++        reply->handle = fd;  /* the thread's place in the shared memory */
++#else
+         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
+         send_client_fd( current->process, fd, reply->handle );
++#endif
+     }
+ }
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4218,6 +4218,7 @@
+ @REPLY
+     int           type;         /* inproc sync type */
+     unsigned int access;        /* handle access rights */
++    unsigned __int64 object;    /* object in the shared memory, instead of a fd, on macOS */
+ @END
+ 
+ 
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6032,6 +6032,7 @@
+     struct reply_header __header;
+     int           type;
+     unsigned int access;
++    unsigned __int64 object;
+ };
+ 
+ 
+@@ -7206,6 +7207,6 @@
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 993
++#define SERVER_PROTOCOL_VERSION 994
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -2312,7 +2312,8 @@
+ C_ASSERT( sizeof(struct get_inproc_sync_fd_request) == 16 );
+ C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, type) == 8 );
+ C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, access) == 12 );
+-C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 16 );
++C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, object) == 16 );
++C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 24 );
+ C_ASSERT( sizeof(struct get_inproc_alert_fd_request) == 16 );
+ C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct get_inproc_alert_fd_reply) == 16 );
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3384,6 +3384,7 @@
+ {
+     fprintf( stderr, " type=%d", req->type );
+     fprintf( stderr, ", access=%08x", req->access );
++    dump_uint64( ", object=", &req->object );
+ }
+ 
+ static void dump_get_inproc_alert_fd_request( const struct get_inproc_alert_fd_request *req )

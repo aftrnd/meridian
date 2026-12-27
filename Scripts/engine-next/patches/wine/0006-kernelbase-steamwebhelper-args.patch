@@ -1,0 +1,45 @@
+kernelbase: Let the caller add options to Steam's web helper.
+
+The x86_64 engine's patch 0001, for Wine 12. Steam's windows are drawn by
+Chromium, whose GPU process draws into a window that belongs to its browser
+process. winemac cannot show that, and the windows stay black (seen in this
+engine Dec 15 2026: "Sign in to Steam", black). With --in-process-gpu both are
+one process. Steam has no option of its own that passes it on.
+
+--- a/dlls/kernelbase/process.c	2026-12-15 15:07:21
++++ b/dlls/kernelbase/process.c	2026-12-15 15:07:21
+@@ -558,6 +558,34 @@
+     {
+         if (!(tidy_cmdline = get_file_name( cmd_line, name, ARRAY_SIZE(name) ))) return FALSE;
+         app_name = name;
++    }
++
++    /* Meridian: append MERIDIAN_STEAMWEBHELPER_ARGS to the command line of
++     * Steam's Chromium browser process (steamwebhelper.exe without --type=).
++     * Its separate GPU process draws into a window of the browser process,
++     * which winemac cannot show: --in-process-gpu keeps both in one. */
++    {
++        const WCHAR *base = wcsrchr( app_name, '\\' );
++        DWORD extra;
++
++        if (!wcsicmp( base ? base + 1 : app_name, L"steamwebhelper.exe" ) && !wcsstr( tidy_cmdline, L"--type=" ) &&
++            (extra = GetEnvironmentVariableW( L"MERIDIAN_STEAMWEBHELPER_ARGS", NULL, 0 )))
++        {
++            SIZE_T len = lstrlenW( tidy_cmdline );
++            WCHAR *new_cmdline = RtlAllocateHeap( GetProcessHeap(), 0, (len + 1 + extra) * sizeof(WCHAR) );
++
++            if (!new_cmdline)
++            {
++                status = STATUS_NO_MEMORY;
++                goto done;
++            }
++            memcpy( new_cmdline, tidy_cmdline, len * sizeof(WCHAR) );
++            new_cmdline[len] = ' ';
++            GetEnvironmentVariableW( L"MERIDIAN_STEAMWEBHELPER_ARGS", new_cmdline + len + 1, extra );
++            if (tidy_cmdline != cmd_line) RtlFreeHeap( GetProcessHeap(), 0, tidy_cmdline );
++            tidy_cmdline = new_cmdline;
++            TRACE( "steamwebhelper command line %s\n", debugstr_w(tidy_cmdline) );
++        }
+     }
+ 
+     /* Warn if unsupported features are used */

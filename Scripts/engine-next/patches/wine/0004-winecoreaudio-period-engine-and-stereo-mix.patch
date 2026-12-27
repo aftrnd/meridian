@@ -1,0 +1,386 @@
+winecoreaudio: Pace a game's sound by its period, and mix in plain stereo at 48 kHz.
+
+The x86_64 engine's three audio fixes (its patches 0002, 0003 and 0005), for
+Wine 12's driver.
+
+1. Channels with no speaker positions are presented as stereo. A pro audio
+   interface offers 10 unnamed outputs; games mixed for 10 and the speakers on
+   the first two played a part of it.
+
+2. A small buffer sits between the game's buffer and the device. The device
+   pulled straight from the game's, at moments of its own, so a game that
+   refills when one period is left (SDL2's rule) could be found empty, and a
+   game woken a little late was heard as a gap. The period timer now moves one
+   period across per tick, as the Windows audio engine does.
+
+3. Games are told 48 kHz (or 44.1) when the device runs faster. The AudioUnit
+   converts, natively, instead of the game's own mixer in translated code.
+
+Wine 12 also set the device's buffer to the stream's period, counting the
+stream's frames as the device's (480 frames of a 48 kHz game are half a
+period at 96 kHz). With the buffer in between, the device only needs to pull
+no more than a period at a time: it is lowered to that if it pulls more, in
+its own frames, and left alone otherwise.
+
+--- a/dlls/winecoreaudio.drv/coreaudio.c	2026-12-15 13:58:54
++++ b/dlls/winecoreaudio.drv/coreaudio.c	2026-12-15 14:43:13
+@@ -102,6 +102,21 @@
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++
++    /* Render: a FIFO between the client buffer and the AudioUnit. The period
++     * timer moves exactly one period into it per tick, so the padding a client
++     * sees drops by one period per event, as with the Windows audio engine;
++     * the device drains it in its own IO-buffer-sized pulls. Without it the
++     * device pulled straight from the client buffer, and clients that refill
++     * only when one period is left (SDL2) ran dry between ticks. */
++    BYTE *dev_buffer;
++    UINT32 dev_bufsize_frames, dev_offs_frames, dev_held_frames;
++    UINT32 dev_pull_frames; /* largest render pull seen (or expected) */
++    UINT32 dev_underruns;
++    BOOL dev_starved; /* starting, or the device found the FIFO short */
++    LONGLONG dev_last_tick; /* of the period timer, in performance counter units */
++    UINT64 last_pos;
++    double dev_level_err; /* smoothed FIFO level above target, in frames */
+ };
+ 
+ static ULONG_PTR zero_bits = 0;
+@@ -366,6 +381,67 @@
+         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
+ }
+ 
++/* Render FIFO level the period timer keeps ahead of the device: one device
++ * pull, one period, and a quarter period for timer jitter. */
++static UINT32 render_target_frames(const struct coreaudio_stream *stream)
++{
++    UINT32 target = stream->dev_pull_frames + stream->period_frames + stream->period_frames / 4;
++    return min(target, stream->dev_bufsize_frames - stream->period_frames);
++}
++
++/* Appends frames to the render FIFO from src (NULL for silence). */
++static void render_fifo_append(struct coreaudio_stream *stream, const BYTE *src, UINT32 frames)
++{
++    UINT32 block = stream->fmt->nBlockAlign;
++    UINT32 tail = (stream->dev_offs_frames + stream->dev_held_frames) % stream->dev_bufsize_frames;
++    UINT32 chunk = min(frames, stream->dev_bufsize_frames - tail);
++
++    if(src){
++        memcpy(stream->dev_buffer + tail * block, src, chunk * block);
++        memcpy(stream->dev_buffer, src + chunk * block, (frames - chunk) * block);
++    }else{
++        silence_buffer(stream, stream->dev_buffer + tail * block, chunk);
++        silence_buffer(stream, stream->dev_buffer, frames - chunk);
++    }
++    stream->dev_held_frames += frames;
++}
++
++/* One period timer tick for a playing render stream: lead with silence when
++ * starting or after the device found the FIFO short (never otherwise, as that
++ * would be a gap of its own), then move exactly one period (or what the
++ * client has) out of the client buffer. */
++static void render_tick_nolock(struct coreaudio_stream *stream)
++{
++    UINT32 target = render_target_frames(stream), frames, chunk;
++    LARGE_INTEGER now;
++
++    if(stream->flow != eRender || !stream->playing)
++        return;
++
++    NtQueryPerformanceCounter(&now, NULL);
++    if(stream->dev_starved){
++        /* a tick much more than a period late means the timer thread stood still,
++         * otherwise the client delivered late */
++        if(stream->dev_underruns && stream->held_frames)
++            WARN("render FIFO ran dry while the client had data (%u times), this tick came %d ms after the last\n",
++                 stream->dev_underruns, (int)((now.QuadPart - stream->dev_last_tick) / 10000));
++        if(stream->dev_held_frames < target)
++            render_fifo_append(stream, NULL, target - stream->dev_held_frames);
++        stream->dev_starved = FALSE;
++    }
++    stream->dev_last_tick = now.QuadPart;
++
++    frames = min(stream->held_frames, stream->period_frames);
++    frames = min(frames, stream->dev_bufsize_frames - stream->dev_held_frames);
++    chunk = min(frames, stream->bufsize_frames - stream->lcl_offs_frames);
++    render_fifo_append(stream, stream->local_buffer + stream->lcl_offs_frames * stream->fmt->nBlockAlign, chunk);
++    render_fifo_append(stream, stream->local_buffer, frames - chunk);
++    stream->lcl_offs_frames = (stream->lcl_offs_frames + frames) % stream->bufsize_frames;
++    stream->held_frames -= frames;
++
++    stream->dev_level_err += ((double)stream->dev_held_frames - target - stream->dev_level_err) / 32;
++}
++
+ /* Silence the data in an AudioBufferList */
+ static void ca_silence_buffer(AudioBufferList *data, struct coreaudio_stream *stream,
+                               UINT32 start_frame, UINT32 n_frames)
+@@ -448,30 +524,38 @@
+     os_unfair_lock_lock(&stream->lock);
+ 
+     if(stream->playing){
+-        lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+-        to_copy_frames = min(nframes, stream->held_frames);
++        if(nframes > stream->dev_pull_frames)
++            stream->dev_pull_frames = nframes;
++
++        lcl_offs_bytes = stream->dev_offs_frames * stream->fmt->nBlockAlign;
++        to_copy_frames = min(nframes, stream->dev_held_frames);
+         to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+ 
+-        chunk_frames = stream->bufsize_frames - stream->lcl_offs_frames;
++        chunk_frames = stream->dev_bufsize_frames - stream->dev_offs_frames;
+         chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
+ 
+         if(stream->mixer_unit){
+             if(to_copy_bytes > chunk_bytes){
+-                convert_to_canonical(stream, stream->local_buffer + lcl_offs_bytes, data, chunk_frames, 0);
+-                convert_to_canonical(stream, stream->local_buffer, data, to_copy_frames - chunk_frames, chunk_frames);
++                convert_to_canonical(stream, stream->dev_buffer + lcl_offs_bytes, data, chunk_frames, 0);
++                convert_to_canonical(stream, stream->dev_buffer, data, to_copy_frames - chunk_frames, chunk_frames);
+             }else
+-                convert_to_canonical(stream, stream->local_buffer + lcl_offs_bytes, data, to_copy_frames, 0);
++                convert_to_canonical(stream, stream->dev_buffer + lcl_offs_bytes, data, to_copy_frames, 0);
+         }else{
+             if(to_copy_bytes > chunk_bytes){
+-                memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
+-                memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
++                memcpy(data->mBuffers[0].mData, stream->dev_buffer + lcl_offs_bytes, chunk_bytes);
++                memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->dev_buffer, to_copy_bytes - chunk_bytes);
+             }else
+-                memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
++                memcpy(data->mBuffers[0].mData, stream->dev_buffer + lcl_offs_bytes, to_copy_bytes);
+         }
+ 
+-        stream->lcl_offs_frames += to_copy_frames;
+-        stream->lcl_offs_frames %= stream->bufsize_frames;
+-        stream->held_frames -= to_copy_frames;
++        stream->dev_offs_frames += to_copy_frames;
++        stream->dev_offs_frames %= stream->dev_bufsize_frames;
++        stream->dev_held_frames -= to_copy_frames;
++
++        if(to_copy_frames < nframes && !stream->dev_starved){
++            stream->dev_starved = TRUE;
++            stream->dev_underruns++;
++        }
+     }else
+         to_copy_bytes = to_copy_frames = 0;
+ 
+@@ -1189,27 +1273,6 @@
+     if (sc != noErr)
+     {
+         WARN("Failed to get device buffer frame size: %x\n", (int)sc);
+-        return osstatus_to_hresult(sc);
+-    }
+-
+-    return S_OK;
+-}
+-
+-static HRESULT set_device_period_frame_size(AudioDeviceID dev_id, EDataFlow flow,
+-                                            unsigned int period_frames)
+-{
+-    AudioObjectPropertyAddress addr;
+-    UInt32 size;
+-    OSStatus sc;
+-
+-    addr.mSelector = kAudioDevicePropertyBufferFrameSize;
+-    addr.mScope = get_scope(flow);
+-    addr.mElement = kAudioObjectPropertyElementMain;
+-    size = sizeof(period_frames);
+-    sc = AudioObjectSetPropertyData(dev_id, &addr, 0, NULL, size, &period_frames);
+-    if (sc != noErr)
+-    {
+-        WARN("Failed to set device buffer frame size: %x\n", (int)sc);
+         return osstatus_to_hresult(sc);
+     }
+ 
+@@ -1239,10 +1302,42 @@
+     return S_OK;
+ }
+ 
++/* Have the device pull no more than a period at a time. What it pulls, in the
++ * stream's frames, goes to pull_frames. A device that pulls less than a period
++ * is left alone: the period timer paces the stream, not the device. */
++static HRESULT limit_device_pull(AudioDeviceID dev_id, EDataFlow flow, unsigned int rate,
++                                 unsigned int period_frames, unsigned int *pull_frames)
++{
++    unsigned int dev_rate, dev_frames, min_frames, max_frames, want;
++    AudioObjectPropertyAddress addr;
++    OSStatus sc;
++    HRESULT hr;
++
++    if(FAILED(hr = get_device_sample_rate(dev_id, flow, &dev_rate)) ||
++       FAILED(hr = get_device_period_frame_size(dev_id, flow, &dev_frames)) ||
++       FAILED(hr = get_device_period_frame_range(dev_id, flow, &min_frames, &max_frames)))
++        return hr;
++
++    want = max(min_frames, min(max_frames, muldiv(period_frames, dev_rate, rate)));
++    if(want < dev_frames){
++        addr.mSelector = kAudioDevicePropertyBufferFrameSize;
++        addr.mScope = get_scope(flow);
++        addr.mElement = kAudioObjectPropertyElementMain;
++        sc = AudioObjectSetPropertyData(dev_id, &addr, 0, NULL, sizeof(want), &want);
++        if(sc == noErr)
++            dev_frames = want;
++        else
++            WARN("Failed to set device buffer frame size: %x\n", (int)sc);
++    }
++
++    *pull_frames = muldiv(dev_frames, rate, dev_rate) + 1;
++    return S_OK;
++}
++
+ static NTSTATUS unix_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+-    unsigned int min_period_frames, max_period_frames;
++    unsigned int pull_frames;
+     struct coreaudio_stream *stream;
+     AURenderCallbackStruct input;
+     OSStatus sc;
+@@ -1273,15 +1368,22 @@
+     stream->flags = params->flags;
+     stream->share = params->share;
+ 
+-    if (FAILED(params->result = get_device_period_frame_range(stream->dev_id, stream->flow,
+-                                                              &min_period_frames,
+-                                                              &max_period_frames)))
++    stream->period = params->period;
++    if (FAILED(params->result = limit_device_pull(stream->dev_id, stream->flow, stream->fmt->nSamplesPerSec,
++                                                  stream->period_frames, &pull_frames)))
+         goto end;
+ 
+-    stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
+-    stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
+-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+-        goto end;
++    if (stream->flow == eRender)
++    {
++        stream->dev_pull_frames = pull_frames;
++        stream->dev_starved = TRUE;
++        stream->dev_bufsize_frames = 4 * stream->period_frames + 2 * max(pull_frames, 4096);
++        if (!(stream->dev_buffer = malloc(stream->dev_bufsize_frames * stream->fmt->nBlockAlign)))
++        {
++            params->result = E_OUTOFMEMORY;
++            goto end;
++        }
++    }
+ 
+     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+@@ -1349,6 +1451,7 @@
+         if(stream->converter) AudioConverterDispose(stream->converter);
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+         if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++        free(stream->dev_buffer);
+         free(stream->fmt);
+         free(stream);
+     } else {
+@@ -1381,6 +1484,7 @@
+     free(stream->resamp_buffer);
+     free(stream->wrap_buffer);
+     free(stream->cap_buffer);
++    free(stream->dev_buffer);
+     if(stream->local_buffer){
+         size = 0;
+         NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer,
+@@ -1408,10 +1512,29 @@
+                                                        &params->fmt->Format.nChannels,
+                                                        &params->fmt->dwChannelMask)))
+         return STATUS_SUCCESS;
++
++    /* Channels without speaker positions are not a speaker setup. Pro audio
++     * interfaces label every channel Unknown: a 10-channel one reported no
++     * positions and a preferred stereo pair of 1+2. Reported as it is, a game
++     * spreads its mix over 10 outputs and the monitors on 1+2 play a mangled
++     * fraction of it. Mac programs play stereo on such devices, so present
++     * stereo: the AudioUnit maps it to the first two channels. */
++    if(params->flow == eRender && !params->fmt->dwChannelMask && params->fmt->Format.nChannels > 2){
++        TRACE("No speaker positions on %u channels, using stereo\n", params->fmt->Format.nChannels);
++        params->fmt->Format.nChannels = 2;
++        params->fmt->dwChannelMask = KSAUDIO_SPEAKER_STEREO;
++    }
+ 
+     if(FAILED(params->result = get_device_sample_rate(dev_id, params->flow, &params->fmt->Format.nSamplesPerSec)))
+         return STATUS_SUCCESS;
+ 
++    /* Games never need more than 48 kHz. At a pro interface's 96 or 192 kHz a
++     * game mixes and resamples two to four times the audio on its own audio
++     * thread. Report 48 kHz (44.1 kHz for its multiples): the AudioUnit
++     * converts to the device's rate natively. */
++    if(params->flow == eRender && params->fmt->Format.nSamplesPerSec > 48000)
++        params->fmt->Format.nSamplesPerSec = params->fmt->Format.nSamplesPerSec % 44100 ? 48000 : 44100;
++
+     params->fmt->Format.wBitsPerSample = 32;
+     params->fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+ 
+@@ -1676,6 +1799,8 @@
+     }
+ 
+     latency += stream_latency;
++    if(stream->flow == eRender)
++        latency += render_target_frames(stream);
+     /* pretend we process audio in Period chunks, so max latency includes
+      * the period time */
+     *params->latency = muldiv(latency, 10000000, stream->fmt->nSamplesPerSec) + stream->period;
+@@ -1714,6 +1839,19 @@
+     next.QuadPart = last.QuadPart + stream->period;
+ 
+     while(!stream->please_quit){
++        LONGLONG drift = 0;
++
++        os_unfair_lock_lock(&stream->lock);
++        if(stream->flow == eRender && stream->playing){
++            render_tick_nolock(stream);
++            /* The device clock is not the timer's: a FIFO that settles above
++             * target means the device runs slower, so lengthen the ticks a
++             * little (and the reverse), at most 0.5%. */
++            drift = (LONGLONG)(stream->dev_level_err * 10000000.0 / stream->fmt->nSamplesPerSec / 64);
++            drift = max(-stream->period / 200, min(stream->period / 200, drift));
++        }
++        os_unfair_lock_unlock(&stream->lock);
++
+         NtSetEvent(stream->event, NULL);
+         NtDelayExecution(FALSE, &delay);
+         NtQueryPerformanceCounter(&last, NULL);
+@@ -1725,7 +1863,7 @@
+             adjust = -stream->period / 2;
+ 
+         delay.QuadPart = -(stream->period + adjust);
+-        next.QuadPart += stream->period;
++        next.QuadPart += stream->period + drift;
+     }
+ }
+ 
+@@ -1743,6 +1881,7 @@
+         params->result = AUDCLNT_E_NOT_STOPPED;
+     else{
+         stream->playing = TRUE;
++        stream->dev_starved = TRUE;
+         params->result = S_OK;
+     }
+ 
+@@ -1792,6 +1931,11 @@
+         stream->wri_offs_frames = 0;
+         stream->cap_offs_frames = 0;
+         stream->cap_held_frames = 0;
++        stream->dev_offs_frames = 0;
++        stream->dev_held_frames = 0;
++        stream->dev_level_err = 0;
++        stream->dev_starved = TRUE;
++        stream->last_pos = 0;
+         params->result = S_OK;
+     }
+ 
+@@ -2019,6 +2163,12 @@
+     os_unfair_lock_lock(&stream->lock);
+ 
+     *params->pos = stream->written_frames - stream->held_frames;
++    if(stream->flow == eRender){
++        /* Frames still in the FIFO have not played yet. */
++        *params->pos = *params->pos > stream->dev_held_frames ? *params->pos - stream->dev_held_frames : 0;
++        if(*params->pos < stream->last_pos) *params->pos = stream->last_pos;
++        stream->last_pos = *params->pos;
++    }
+ 
+     if(stream->share == AUDCLNT_SHAREMODE_SHARED)
+         *params->pos *= stream->fmt->nBlockAlign;

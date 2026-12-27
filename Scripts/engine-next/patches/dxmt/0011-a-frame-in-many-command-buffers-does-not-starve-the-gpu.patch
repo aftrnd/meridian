@@ -1,0 +1,35 @@
+dxmt: A frame in many command buffers does not starve the GPU.
+
+DXMT ends a command buffer at every timestamp, event and occlusion query of the
+game, so that each gets its answer early and a timestamp its own time (it is the
+end of its command buffer). At most 32 could be under way, from the game's
+commit to the GPU's end of it; with all of them taken the game's thread waited.
+
+Unreal takes dozens of timestamps a frame. Far Far West's saloon is 69 command
+buffers a frame, so its thread was never half a frame ahead of the GPU: it
+waited 9.5 ms of every frame for one of the 32, and the thread that turns
+Direct3D into Metal had nothing to do in that time. When it then came to the
+pass that draws the scene (1,900 draws, 3.3 ms of work), the GPU was done with
+all before it and stood still for 2.3 ms. That was 1.4 to 1.9 ms of every 19 ms
+(Dec 20 2026).
+
+With 256 the limit meant for it decides again how far the game may be ahead:
+the frames that wait for the GPU (dxgi.maxQueuedFrames). A command buffer's
+place costs a few hundred bytes; its memory is taken as it is needed and was
+already counted by frames.
+
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -89,7 +89,11 @@
+   size_t size_;
+ };
+ 
+-constexpr uint32_t kCommandChunkCount = 32;
++// Command buffers under way at once, from the game's commit to the GPU's end
++// of them. Enough for three frames of a game that takes 80 timestamps in each,
++// so that max_latency_ is what holds the game back, not this: with less than a
++// frame of them the GPU runs dry while a later pass of it is still encoded.
++constexpr uint32_t kCommandChunkCount = 256;
+ 
+ class CommandQueue;
+ 

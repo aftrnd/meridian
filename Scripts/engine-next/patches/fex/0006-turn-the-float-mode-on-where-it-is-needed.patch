@@ -1,0 +1,203 @@
+ARM64EC: Turn the float mode on only where float maths runs.
+
+With FEAT_AFP, FEX runs x86 scalar float instructions in a mode of the
+processor (FPCR.NEP and FPCR.AH) that native code must not see, so it turned
+the mode on at every entry to translated code and off at every exit. For a
+64-bit program each call into Windows is such an exit and entry, and changing
+FPCR is slow: 19 of the 23 ns of a call that does nothing, on an M-series Mac
+(Dec 15 2026). A program that only takes a lock paid for a mode it never used.
+
+Reading FPCR costs next to nothing. So the entry from native code leaves the
+mode alone, a block turns it on in front of its first float operation when it
+is off, and ExitFunctionEC turns it off when it is on. Only the code that
+FEX emits for float operations depends on the mode; the rest already runs on
+processors without it.
+
+4 million uncontended locks: 224 ms before, 59 after (FEX without AFP at
+all: 60). Scalar float stays at 10.7 ms, where leaving AFP out costs 18.2.
+Nothing changes for 32-bit programs, whose Windows is translated too.
+
+test/floatmode.c compares every kind of float instruction, after a call into
+Windows and after other float maths, to the last bit.
+
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -636,7 +636,7 @@
+ 
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (EmitterCTX->HostFeatures.SupportsAFP && Options.SetFloatMode) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -142,6 +142,10 @@
+     // with certain canned values that accelerate some operations. Will (obviously)
+     // not load predicates, even if set to true, on host systems that do not support SVE.
+     bool SetPredRegs {};
++
++    // Whether or not to turn on FPCR.NEP and FPCR.AH. Changing FPCR is slow, so code that is entered often
++    // and may not do any float maths leaves it to the first block that does, see EmitSetFloatMode.
++    bool SetFloatMode {true};
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -125,7 +125,8 @@
+ 
+   ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+ 
+-  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
++  // The float mode stays as native code left it. Blocks that need it turn it on, see Arm64JITCore::EmitSetFloatMode.
++  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true, .SetFloatMode = false});
+ 
+   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+   // using the call-ret stack to avoid unbalancing it.
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -805,6 +805,94 @@
+ #endif
+ }
+ 
++#ifdef ARCHITECTURE_arm64ec
++// Float maths depends on FPCR.NEP and FPCR.AH when the host has AFP: which bits a scalar operation leaves alone, how
++// fmin and fmax choose, the sign of a default NaN and how precise the RPRES estimates are.
++static bool NeedsFloatMode(FEXCore::IR::IROps Op) {
++  switch (Op) {
++  // Saves the whole FPCR, for PopRoundingMode to put back.
++  case FEXCore::IR::OP_PUSHROUNDINGMODE:
++  case FEXCore::IR::OP_FLOAT_TOGPR_S:
++  case FEXCore::IR::OP_FLOAT_TOGPR_ZS:
++  case FEXCore::IR::OP_FCMP:
++  case FEXCore::IR::OP_VFADDSCALARINSERT:
++  case FEXCore::IR::OP_VFSUBSCALARINSERT:
++  case FEXCore::IR::OP_VFMULSCALARINSERT:
++  case FEXCore::IR::OP_VFDIVSCALARINSERT:
++  case FEXCore::IR::OP_VFMINSCALARINSERT:
++  case FEXCore::IR::OP_VFMAXSCALARINSERT:
++  case FEXCore::IR::OP_VFSQRTSCALARINSERT:
++  case FEXCore::IR::OP_VFRSQRTSCALARINSERT:
++  case FEXCore::IR::OP_VFRECPSCALARINSERT:
++  case FEXCore::IR::OP_VFTOFSCALARINSERT:
++  case FEXCore::IR::OP_VSTOFVECTORINSERT:
++  case FEXCore::IR::OP_VSTOFGPRINSERT:
++  case FEXCore::IR::OP_VFTOISCALARINSERT:
++  case FEXCore::IR::OP_VFCMPSCALARINSERT:
++  case FEXCore::IR::OP_VFMLASCALARINSERT:
++  case FEXCore::IR::OP_VFMLSSCALARINSERT:
++  case FEXCore::IR::OP_VFNMLASCALARINSERT:
++  case FEXCore::IR::OP_VFNMLSSCALARINSERT:
++  case FEXCore::IR::OP_VFCOPYSIGN:
++  case FEXCore::IR::OP_VFABS:
++  case FEXCore::IR::OP_VFNEG:
++  case FEXCore::IR::OP_VFRECP:
++  case FEXCore::IR::OP_VFRECPPRECISION:
++  case FEXCore::IR::OP_VFSQRT:
++  case FEXCore::IR::OP_VFRSQRT:
++  case FEXCore::IR::OP_VFRSQRTPRECISION:
++  case FEXCore::IR::OP_VFADD:
++  case FEXCore::IR::OP_VFADDP:
++  case FEXCore::IR::OP_VFADDV:
++  case FEXCore::IR::OP_VFSUB:
++  case FEXCore::IR::OP_VFMUL:
++  case FEXCore::IR::OP_VFDIV:
++  case FEXCore::IR::OP_VFMIN:
++  case FEXCore::IR::OP_VFMAX:
++  case FEXCore::IR::OP_VFCMPEQ:
++  case FEXCore::IR::OP_VFCMPNEQ:
++  case FEXCore::IR::OP_VFCMPLT:
++  case FEXCore::IR::OP_VFCMPGT:
++  case FEXCore::IR::OP_VFCMPLE:
++  case FEXCore::IR::OP_VFCMPORD:
++  case FEXCore::IR::OP_VFCMPUNO:
++  case FEXCore::IR::OP_VFCADD:
++  case FEXCore::IR::OP_VFMLA:
++  case FEXCore::IR::OP_VFMLS:
++  case FEXCore::IR::OP_VFNMLA:
++  case FEXCore::IR::OP_VFNMLS:
++  case FEXCore::IR::OP_FLOAT_FROMGPR_S:
++  case FEXCore::IR::OP_FLOAT_FTOF:
++  case FEXCore::IR::OP_VECTOR_STOF:
++  case FEXCore::IR::OP_VECTOR_FTOS:
++  case FEXCore::IR::OP_VECTOR_FTOZS:
++  case FEXCore::IR::OP_VECTOR_FTOF:
++  case FEXCore::IR::OP_VFCVTL2:
++  case FEXCore::IR::OP_VFCVTN2:
++  case FEXCore::IR::OP_VBFCVTN:
++  case FEXCore::IR::OP_VBFCVTN2:
++  case FEXCore::IR::OP_VECTOR_FTOI:
++  case FEXCore::IR::OP_VECTOR_FTOISIZED:
++  case FEXCore::IR::OP_VECTOR_F64TOI32: return true;
++  default: return false;
++  }
++}
++
++// Every call from translated code into Windows is a trip through native code, which wants FPCR.NEP and FPCR.AH off.
++// Changing FPCR is slow and reading it is not, so it's only changed when the code on one of the sides needs it:
++// ExitFunctionEC turns the mode off when it's on, and the first float operation of a block turns it on when it's off.
++void Arm64JITCore::EmitSetFloatMode() {
++  ARMEmitter::ForwardLabel AlreadySet;
++  mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++  (void)tbnz(TMP1, 2, &AlreadySet);
++  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1,
++      (1U << 2) |   // NEP
++        (1U << 1)); // AH
++  msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++  (void)Bind(&AlreadySet);
++}
++#endif
++
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+@@ -993,7 +1081,16 @@
+       BindOrRestart(Target);
+     }
+ 
++#ifdef ARCHITECTURE_arm64ec
++    bool FloatModeKnownSet = !HostSupportsAFP;
++#endif
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++#ifdef ARCHITECTURE_arm64ec
++      if (!FloatModeKnownSet && NeedsFloatMode(IROp->Op)) {
++        EmitSetFloatMode();
++        FloatModeKnownSet = true;
++      }
++#endif
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -656,6 +656,9 @@
+   void EmitSuspendInterruptCheck();
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
++#ifdef ARCHITECTURE_arm64ec
++  void EmitSetFloatMode();
++#endif
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -55,10 +55,14 @@
+   // Expects the target code address in x9
+ .global ExitFunctionEC
+ ExitFunctionEC:
+-  // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour. Writing FPCR is slow and
++  // they're only set if a block that does float maths ran since the last exit.
+   mrs x17, fpcr
+-  and x17, x17, #~6 // NEP + AH
++  tst x17, #6 // NEP + AH
++  b.eq float_mode_off
++  and x17, x17, #~6
+   msr fpcr, x17
++float_mode_off:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell

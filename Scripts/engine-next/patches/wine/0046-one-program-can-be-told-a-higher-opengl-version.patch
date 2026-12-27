@@ -1,0 +1,80 @@
+win32u: One program can be told a higher OpenGL version.
+
+Apple's OpenGL says 2.1 for every context that keeps the old functions, whatever
+was asked for. A Windows driver says 3.0 or more for the same one, so a game may
+ask for 3.0, compare the number and give up, although it draws with nothing that
+2.1 does not have. MoonQuest does on its highest graphics setting: "Cannot
+initialise OpenGL 3.0!" after it has closed its window. All 20 of its shaders are
+written for 2.1, and all 20 build and draw here.
+
+MERIDIAN_OPENGL_VERSION is the number such a program is told. It is a setting for
+one program (AppDefaults\<app.exe>\Environment), never for all: a program that
+chooses what it uses by the number would choose what the Mac does not have. Only
+the program's own copy of the number changes, and asking for it leaves no error behind;
+the extensions stay the real ones.
+
+Test: run-opengl.sh, "the version a program is told", 64-bit and 32-bit.
+
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -236,10 +236,11 @@
+ static BOOL get_integer( TEB *teb, GLenum pname, GLint *data )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
++    struct opengl_client_context *client;
+     struct opengl_drawable *draw, *read;
+     struct opengl_context *ctx;
+ 
+-    if (!(ctx = get_current_context( teb, &draw, &read, NULL )))
++    if (!(ctx = get_current_context( teb, &draw, &read, &client )))
+     {
+         set_gl_error( teb, GL_INVALID_OPERATION );
+         return FALSE;
+@@ -252,6 +253,16 @@
+         return TRUE;
+     case GL_READ_FRAMEBUFFER_BINDING:
+         *data = ctx->read_fbo;
++        return TRUE;
++    case GL_MAJOR_VERSION:
++    case GL_MINOR_VERSION:
++    case GL_NUM_EXTENSIONS:
++    case GL_CONTEXT_FLAGS:
++        /* Meridian: the program's side fills these in with its own copy. The
++         * Mac's OpenGL 2.1 knows none of them, and asking it would leave an
++         * error in a context that was told to say 3.0 (win32u). */
++        if (client->attrs.major < 3) break;
++        *data = 0;
+         return TRUE;
+     case GL_DEVICE_NODE_MASK_EXT:
+         if (!funcs->p_query_renderer) break;
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -307,7 +307,7 @@
+     struct opengl_context *root = get_root_context( context->attrs );
+     struct opengl_client_context *client;
+     BOOL doublebuffer;
+-    const char *str;
++    const char *str, *reported;
+     size_t len;
+ 
+     if (!(str = (const char *)funcs->p_glGetString( GL_VERSION ))) str = "1.0";
+@@ -330,6 +330,19 @@
+ 
+         if ((len = strlen( str )) >= ARRAY_SIZE(client->version_str)) FIXME( "version_str buffer too small, need %zu\n", len );
+         lstrcpynA( client->version_str, str, ARRAY_SIZE(client->version_str) );
++
++        /* Meridian: the version to report instead, for a program that asks for
++         * 3.0 and goes on only if it reads 3.0. Apple's OpenGL says 2.1 for
++         * every context that keeps the old functions, where a Windows driver
++         * says more. Only the program's copy changes, and only this number:
++         * the extensions stay the real ones. */
++        if (context->attrs.major < 3 && (reported = getenv( "MERIDIAN_OPENGL_VERSION" )) && atoi( reported ) >= 3)
++        {
++            const char *rest = strchr( str, ' ' );
++            parse_version( reported, &client->attrs.major, &client->attrs.minor );
++            snprintf( client->version_str, ARRAY_SIZE(client->version_str), "%d.%d%s",
++                      client->attrs.major, client->attrs.minor, rest ? rest : "" );
++        }
+ 
+         client->extensions[GL_EXT_memory_object_win32] = context->extensions[GL_EXT_memory_object_fd];
+         client->extensions[GL_EXT_semaphore_win32] = context->extensions[GL_EXT_semaphore_fd];

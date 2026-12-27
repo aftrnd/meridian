@@ -1,0 +1,413 @@
+Answer ordinary x87 arithmetic without software.
+
+x87 numbers have 80 bits. FEX works them out in software, and for each
+operation saves and reloads every register: 60 to 80 ns for an addition, where
+Rosetta takes 23. 32-bit games do all their arithmetic this way, and Mono,
+the C# engine of many Unity games, takes its square roots there in 64-bit
+programs too: in Mountain 8% of the main thread went into it (Dec 16 2026).
+
+Windows programs start with the precision set to a double's 53 bits, and
+Direct3D 9 sets it to a float's 24. For ordinary numbers the host's own
+arithmetic then gives the same bits, so the stubs through which translated
+code calls the software now try that first. When it holds is written above
+Dispatcher::EmitF80FastPath; everything else goes to the software as before.
+
+An addition takes 5.5 ns, a square root 4.5. test/x87.c compares 19 operations
+in every precision and rounding, in 64-bit and 32-bit programs: not one bit
+changed in 125 million results.
+
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -91,6 +91,8 @@
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
++  // Zero where an operation has no fast path and goes straight to its ABI's handler
++  std::array<uint64_t, FEXCore::Core::OPINDEX_MAX> F80FastPointers {};
+   /**  @} */
+ 
+   uint64_t Start {};
+@@ -118,6 +120,9 @@
+   void EmitF32ToExtF80();
+   void EmitF64ToExtF80();
+ 
++  // The common case of an x87 operation, worked out with the host's doubles where that gives the same bits
++  uint64_t EmitF80FastPath(FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI);
++
+   // Shared label set for the LUT-based F64 log2 path used by both FYL2X and
+   // FYL2XP1. The pool is emitted once via EmitF64Log2Constants.
+   struct F64Log2Constants {
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -35,7 +35,7 @@
+   CTX->SyscallHandler->SleepThread(CTX, Frame);
+ }
+ 
+-constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
++constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 8;
+ 
+ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+   : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
+@@ -706,6 +706,23 @@
+     for (auto ABI : ABIS) {
+       ABIPointers[ABI] = GenerateABICall(ABI);
+     }
++
++    using namespace FEXCore::Core;
++    constexpr static std::pair<FallbackHandlerIndex, FallbackABI> FAST_PATHS[] = {
++      {OPINDEX_F80CVTTO_4, FABI_F80_I16_F32_PTR},        {OPINDEX_F80CVTTO_8, FABI_F80_I16_F64_PTR},
++      {OPINDEX_F80CVTTOINT_2, FABI_F80_I16_I16_PTR},     {OPINDEX_F80CVTTOINT_4, FABI_F80_I16_I32_PTR},
++      {OPINDEX_F80CVT_4, FABI_F32_I16_F80_PTR},          {OPINDEX_F80CVT_8, FABI_F64_I16_F80_PTR},
++      {OPINDEX_F80CVTINT_2, FABI_I16_I16_F80_PTR},       {OPINDEX_F80CVTINT_4, FABI_I32_I16_F80_PTR},
++      {OPINDEX_F80CVTINT_8, FABI_I64_I16_F80_PTR},       {OPINDEX_F80CVTINT_TRUNC2, FABI_I16_I16_F80_PTR},
++      {OPINDEX_F80CVTINT_TRUNC4, FABI_I32_I16_F80_PTR},  {OPINDEX_F80CVTINT_TRUNC8, FABI_I64_I16_F80_PTR},
++      {OPINDEX_F80CMP, FABI_I64_I16_F80_F80_PTR},        {OPINDEX_F80ROUND, FABI_F80_I16_F80_PTR},
++      {OPINDEX_F80SQRT, FABI_F80_I16_F80_PTR},           {OPINDEX_F80ADD, FABI_F80_I16_F80_F80_PTR},
++      {OPINDEX_F80SUB, FABI_F80_I16_F80_F80_PTR},        {OPINDEX_F80MUL, FABI_F80_I16_F80_F80_PTR},
++      {OPINDEX_F80DIV, FABI_F80_I16_F80_F80_PTR},
++    };
++    for (const auto& [Index, ABI] : FAST_PATHS) {
++      F80FastPointers[Index] = EmitF80FastPath(Index, ABI);
++    }
+   }
+ 
+   (void)Bind(&l_CTX);
+@@ -2304,7 +2321,326 @@
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   ret();
+ }
++
++// x87 numbers have 64 bits of precision and 15 of exponent, which takes software: spill, call, refill, 60ns an operation. But
++// programs rarely use all of it. Windows sets the precision to a double's 53 bits and Direct3D 9 to a float's 24, so what is on
++// the stack are doubles, and then the host's own arithmetic on them gives the same bits.
++//
++// Where that holds, and nowhere else, these answer without leaving the registers JITted code sets aside:
++// - Numbers: zero, or exactly a double from 2^-256 up to 2^256. No sum, product or quotient of two such leaves the range where a
++//   double is as precise as an x87 number, so nothing overflows or is denormal, and no exception is raised but "inexact", which
++//   isn't tracked.
++// - 53 bits, round to nearest: x87 and the host round the exact result to the same 53 bits.
++// - 24 bits, round to nearest: rounded a second time here. That equals rounding once unless the 53 bits lie exactly half way
++//   between two floats, because then it is lost on which side the exact result was.
++// - Conversions and comparisons that are exact don't depend on the settings.
++// Everything else goes on to the handler in software, with its operands as they came.
++//
++// NZCV holds the guest's flags: nothing here may touch it.
++uint64_t Dispatcher::EmitF80FastPath(FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI) {
++  using namespace FEXCore::Core;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  constexpr auto W = ARMEmitter::Size::i32Bit;
++  // Between the exponents of a double and an x87 number
++  constexpr uint32_t BIAS = 16383 - 1023;
+ 
++  const auto Address = GetCursorAddress<uint64_t>();
++  ARMEmitter::ForwardLabel Slow;
++
++  // The double in an x87 register, as bits in a general one.
++  auto Unpack = [&](ARMEmitter::VRegister Src, ARMEmitter::XRegister Bits, ARMEmitter::XRegister Exp, ARMEmitter::XRegister Tmp) {
++    ARMEmitter::ForwardLabel Zero, Done;
++    fmov(X, Bits, Src.D());
++    umov<ARMEmitter::SubRegSize::i16Bit>(Exp, Src, 4);
++    (void)cbz(X, Bits, &Zero);
++
++    // More precise than a double, or not a normal number?
++    ubfx(W, Tmp, Bits, 0, 11);
++    (void)cbnz(W, Tmp, &Slow);
++    (void)tbz(Bits, 63, &Slow);
++
++    // The exponent from -256 to 255, anything else is negative or over 511 here.
++    ubfx(W, Tmp, Exp, 0, 15);
++    sub(W, Tmp, Tmp, (16383 - 256) & 0xF000);
++    sub(W, Tmp, Tmp, (16383 - 256) & 0xFFF);
++    lsr(W, Tmp, Tmp, 9);
++    (void)cbnz(W, Tmp, &Slow);
++
++    lsr(W, Tmp, Exp, 15);
++    sub(W, Exp, Exp, BIAS & 0xF000);
++    sub(W, Exp, Exp, BIAS & 0xFFF);
++    ubfx(X, Bits, Bits, 11, 52);
++    bfi(X, Bits, Exp, 52, 11);
++    bfi(X, Bits, Tmp, 63, 1);
++    (void)b(&Done);
++
++    (void)Bind(&Zero);
++    ubfx(W, Tmp, Exp, 0, 15);
++    (void)cbnz(W, Tmp, &Slow);
++    lsl(X, Bits, Exp, 48);
++    (void)Bind(&Done);
++  };
++
++  // And back, for a zero or a normal double.
++  auto Pack = [&](ARMEmitter::VRegister Dst, ARMEmitter::XRegister Bits, ARMEmitter::XRegister Exp, ARMEmitter::XRegister Tmp) {
++    ARMEmitter::ForwardLabel Zero, Done;
++    ubfx(X, Exp, Bits, 52, 11);
++    lsr(X, Tmp, Bits, 63);
++    (void)cbz(W, Exp, &Zero);
++    add(W, Exp, Exp, BIAS & 0xF000);
++    add(W, Exp, Exp, BIAS & 0xFFF);
++    bfi(W, Exp, Tmp, 15, 1);
++    lsl(X, Tmp, Bits, 11);
++    orr(X, Tmp, Tmp, 1ULL << 63);
++    fmov(X, Dst.D(), Tmp);
++    ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, Exp);
++    (void)b(&Done);
++
++    (void)Bind(&Zero);
++    lsl(W, Exp, Tmp, 15);
++    movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
++    ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, Exp);
++    (void)Bind(&Done);
++  };
++
++  // The host rounds as MXCSR says, which x87 doesn't obey.
++  auto HostRoundsToNearest = [&](ARMEmitter::XRegister Tmp) {
++    mrs(Tmp, ARMEmitter::SystemRegister::FPCR);
++    ubfx(W, Tmp, Tmp, 22, 2);
++    (void)cbnz(W, Tmp, &Slow);
++  };
++
++  // Runs the operation's code once for each precision a double can stand in for.
++  auto ForPrecision = [&](auto&& Emit) {
++    ARMEmitter::ForwardLabel Single;
++    HostRoundsToNearest(TMP2);
++    ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
++    ubfx(W, TMP3, TMP3, 8, 4); // rounding control and precision control
++    (void)cbz(W, TMP3, &Single);
++    sub(W, TMP3, TMP3, 2);
++    (void)cbnz(W, TMP3, &Slow);
++    Emit(false);
++    ret();
++    (void)Bind(&Single);
++    Emit(true);
++    ret();
++  };
++
++  // From 53 bits of precision to 24.
++  auto RoundToSingle = [&](ARMEmitter::XRegister Bits, ARMEmitter::XRegister Tmp, ARMEmitter::ForwardLabel* Halfway) {
++    ubfx(X, Tmp, Bits, 0, 29);
++    eor(X, Tmp, Tmp, 1ULL << 28);
++    (void)cbz(X, Tmp, Halfway);
++    LoadConstant(X, Tmp, 1ULL << 28);
++    add(X, Bits, Bits, Tmp);
++    and_(X, Bits, Bits, ~((1ULL << 29) - 1));
++  };
++
++  // TMP4 comes with the handler's address. It is needed as a register here, Slow loads it again.
++  switch (Index) {
++  case OPINDEX_F80ADD:
++  case OPINDEX_F80SUB:
++  case OPINDEX_F80MUL:
++  case OPINDEX_F80DIV: {
++    ForPrecision([&](bool Single) {
++      ARMEmitter::ForwardLabel Halfway;
++      Unpack(VTMP1, TMP4, TMP1, TMP2);
++      Unpack(VTMP2, TMP1, TMP2, TMP3);
++      if (Index == OPINDEX_F80DIV) {
++        ubfx(X, TMP2, TMP1, 0, 63);
++        (void)cbz(X, TMP2, &Slow);
++      }
++      fmov(X, VTMP1.D(), TMP4);
++      fmov(X, VTMP2.D(), TMP1);
++      switch (Index) {
++      case OPINDEX_F80ADD: fadd(VTMP1.D(), VTMP1.D(), VTMP2.D()); break;
++      case OPINDEX_F80SUB: fsub(VTMP1.D(), VTMP1.D(), VTMP2.D()); break;
++      case OPINDEX_F80MUL: fmul(VTMP1.D(), VTMP1.D(), VTMP2.D()); break;
++      default: fdiv(VTMP1.D(), VTMP1.D(), VTMP2.D()); break;
++      }
++      fmov(X, TMP1, VTMP1.D());
++      if (Single) {
++        RoundToSingle(TMP1, TMP2, &Halfway);
++      }
++      Pack(VTMP1, TMP1, TMP2, TMP3);
++      if (Single) {
++        ret();
++        (void)Bind(&Halfway);
++        Pack(VTMP1, TMP4, TMP1, TMP2);
++        fmov(X, TMP4, VTMP2.D());
++        Pack(VTMP2, TMP4, TMP1, TMP2);
++        (void)b(&Slow);
++      }
++    });
++    break;
++  }
++  case OPINDEX_F80SQRT: {
++    ForPrecision([&](bool Single) {
++      ARMEmitter::ForwardLabel Halfway;
++      Unpack(VTMP1, TMP4, TMP1, TMP2);
++      (void)tbnz(TMP4, 63, &Slow);
++      fmov(X, VTMP1.D(), TMP4);
++      fsqrt(VTMP1.D(), VTMP1.D());
++      fmov(X, TMP1, VTMP1.D());
++      if (Single) {
++        RoundToSingle(TMP1, TMP2, &Halfway);
++      }
++      Pack(VTMP1, TMP1, TMP2, TMP3);
++      if (Single) {
++        ret();
++        (void)Bind(&Halfway);
++        Pack(VTMP1, TMP4, TMP1, TMP2);
++        (void)b(&Slow);
++      }
++    });
++    break;
++  }
++  case OPINDEX_F80CMP: {
++    Unpack(VTMP1, TMP4, TMP1, TMP2);
++    Unpack(VTMP2, TMP1, TMP2, TMP3);
++    fmov(X, VTMP1.D(), TMP4);
++    fmov(X, VTMP2.D(), TMP1);
++    fcmgt(ARMEmitter::ScalarRegSize::i64Bit, VTMP1, VTMP2, VTMP1);
++    fmov(X, TMP2, VTMP1.D());
++    fmov(X, VTMP1.D(), TMP4);
++    fcmeq(ARMEmitter::ScalarRegSize::i64Bit, VTMP1, VTMP1, VTMP2);
++    fmov(X, TMP3, VTMP1.D());
++    and_(X, TMP1, TMP3, 1 << IR::FCMP_FLAG_EQ);
++    and_(X, TMP2, TMP2, 1 << IR::FCMP_FLAG_LT);
++    orr(X, TMP1, TMP1, TMP2);
++    ret();
++    break;
++  }
++  case OPINDEX_F80ROUND: {
++    ARMEmitter::ForwardLabel Down, Up, Truncate, Rounded;
++    Unpack(VTMP1, TMP4, TMP1, TMP2);
++    fmov(X, VTMP1.D(), TMP4);
++    ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
++    ubfx(W, TMP3, TMP3, 10, 2);
++    (void)cbz(W, TMP3, &Rounded);
++    (void)tbz(TMP3, 1, &Down);
++    (void)tbz(TMP3, 0, &Up);
++    frintz(VTMP1.D(), VTMP1.D());
++    (void)b(&Truncate);
++    (void)Bind(&Down);
++    frintm(VTMP1.D(), VTMP1.D());
++    (void)b(&Truncate);
++    (void)Bind(&Up);
++    frintp(VTMP1.D(), VTMP1.D());
++    (void)b(&Truncate);
++    (void)Bind(&Rounded);
++    frintn(VTMP1.D(), VTMP1.D());
++    (void)Bind(&Truncate);
++    fmov(X, TMP1, VTMP1.D());
++    Pack(VTMP1, TMP1, TMP2, TMP3);
++    ret();
++    break;
++  }
++  case OPINDEX_F80CVTTO_8: {
++    ARMEmitter::ForwardLabel Normal;
++    fmov(X, TMP1, VTMP1.D());
++    ubfx(X, TMP2, TMP1, 52, 11);
++    add(W, TMP3, TMP2, 1);
++    (void)tbnz(TMP3, 11, &Slow);
++    (void)cbnz(W, TMP2, &Normal);
++    ubfx(X, TMP3, TMP1, 0, 63);
++    (void)cbnz(X, TMP3, &Slow);
++    (void)Bind(&Normal);
++    Pack(VTMP1, TMP1, TMP2, TMP3);
++    ret();
++    break;
++  }
++  case OPINDEX_F80CVTTO_4: {
++    ARMEmitter::ForwardLabel Normal;
++    fmov(W, TMP1, VTMP1.S());
++    ubfx(W, TMP2, TMP1, 23, 8);
++    add(W, TMP3, TMP2, 1);
++    (void)tbnz(TMP3, 8, &Slow);
++    (void)cbnz(W, TMP2, &Normal);
++    ubfx(W, TMP3, TMP1, 0, 31);
++    (void)cbnz(W, TMP3, &Slow);
++    (void)Bind(&Normal);
++    fcvt(VTMP1.D(), VTMP1.S());
++    fmov(X, TMP1, VTMP1.D());
++    Pack(VTMP1, TMP1, TMP2, TMP3);
++    ret();
++    break;
++  }
++  case OPINDEX_F80CVTTOINT_2:
++  case OPINDEX_F80CVTTOINT_4: {
++    // Already extended to 32 bits
++    scvtf(W, VTMP1.D(), TMP2);
++    fmov(X, TMP1, VTMP1.D());
++    Pack(VTMP1, TMP1, TMP2, TMP3);
++    ret();
++    break;
++  }
++  case OPINDEX_F80CVT_8: {
++    Unpack(VTMP1, TMP1, TMP2, TMP3);
++    fmov(X, VTMP1.D(), TMP1);
++    ret();
++    break;
++  }
++  case OPINDEX_F80CVT_4: {
++    ARMEmitter::ForwardLabel Zero;
++    HostRoundsToNearest(TMP2);
++    ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
++    ubfx(W, TMP3, TMP3, 10, 2);
++    (void)cbnz(W, TMP3, &Slow);
++    Unpack(VTMP1, TMP1, TMP2, TMP3);
++    // A float's exponents go from -126 to 127. From -64 to 63 takes one test.
++    ubfx(X, TMP2, TMP1, 52, 11);
++    (void)cbz(W, TMP2, &Zero);
++    sub(W, TMP2, TMP2, 1023 - 64);
++    lsr(W, TMP2, TMP2, 7);
++    (void)cbnz(W, TMP2, &Slow);
++    (void)Bind(&Zero);
++    fmov(X, VTMP1.D(), TMP1);
++    fcvt(VTMP1.S(), VTMP1.D());
++    ret();
++    break;
++  }
++  case OPINDEX_F80CVTINT_2:
++  case OPINDEX_F80CVTINT_4:
++  case OPINDEX_F80CVTINT_8:
++  case OPINDEX_F80CVTINT_TRUNC2:
++  case OPINDEX_F80CVTINT_TRUNC4:
++  case OPINDEX_F80CVTINT_TRUNC8: {
++    ARMEmitter::ForwardLabel Truncate;
++    const bool Truncates = Index == OPINDEX_F80CVTINT_TRUNC2 || Index == OPINDEX_F80CVTINT_TRUNC4 || Index == OPINDEX_F80CVTINT_TRUNC8;
++    const bool Is16 = Index == OPINDEX_F80CVTINT_2 || Index == OPINDEX_F80CVTINT_TRUNC2;
++    const bool Is64 = Index == OPINDEX_F80CVTINT_8 || Index == OPINDEX_F80CVTINT_TRUNC8;
++    const auto Size = Is64 ? X : W;
++    Unpack(VTMP1, TMP1, TMP2, TMP3);
++    // Under half of the integer's range, so that rounding can't leave it.
++    ubfx(X, TMP2, TMP1, 52, 11);
++    sub(W, TMP2, TMP2, 1023 + (Is16 ? 16 : Is64 ? 64 : 32) - 2);
++    (void)tbz(TMP2, 31, &Slow);
++    if (!Truncates) {
++      ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
++      ubfx(W, TMP3, TMP3, 10, 2);
++      eor(W, TMP2, TMP3, 3);
++      (void)cbz(W, TMP2, &Truncate);
++      (void)cbnz(W, TMP3, &Slow);
++      fmov(X, VTMP1.D(), TMP1);
++      fcvtns(Size, TMP1, VTMP1.D());
++      ret();
++    }
++    (void)Bind(&Truncate);
++    fmov(X, VTMP1.D(), TMP1);
++    fcvtzs(Size, TMP1, VTMP1.D());
++    ret();
++    break;
++  }
++  default: ERROR_AND_DIE_FMT("No x87 fast path for {}", ToUnderlying(Index));
++  }
++
++  (void)Bind(&Slow);
++  ldr(TMP4, FALLBACK_HANDLER_OFFSET(Index, Func));
++  b(static_cast<int64_t>(ABIPointers[ABI] - GetCursorAddress<uint64_t>()) / 4);
++  return Address;
++}
++
+ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+   auto Address = GetCursorAddress<uint64_t>();
+   constexpr static auto FallbackPointerReg = TMP4;
+@@ -2761,6 +3097,11 @@
+ 
+     // Fill in the fallback handlers
+     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
++    for (size_t i = 0; i < F80FastPointers.size(); ++i) {
++      if (F80FastPointers[i]) {
++        Ptrs.FallbackHandlerPointers[i].ABIHandler = F80FastPointers[i];
++      }
++    }
+   }
+ }
+ 

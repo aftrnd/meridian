@@ -1,0 +1,171 @@
+ntdll, server: End short waits on time.
+
+macOS wakes a thread that waits for a time late, by up to half of the time it
+asked for, so that it can wake several together. Sleep(12) took 12.7 to 14 ms,
+in today's engine up to 18. A game that sleeps between two frames starts every
+frame at a different moment, and one that wants to be exact spins for the rest.
+
+Sleep and the server's timers now use a timer marked critical, which macOS
+does not put off. Waits on addresses, critical sections and condition
+variables have no such mark: they ask for three quarters of what is left and
+look again, a few times over, which ends on time too (so do waits for objects,
+in mac_sync.c). Only for waits of up to a tenth of a second.
+
+Measured (Dec 16 2026, test/ontime.c, six kinds of wait of four lengths): the
+middle one of a hundred ended 0.1 to 1.8 ms late, now 0.005 to 0.09 ms. An
+Unreal game at 60 frames a second was off from an even 16.67 ms by 0.36 ms, now
+0.14 (as in today's engine), and takes 10 percent less processor time. A bottle
+that does nothing costs the same as before.
+
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -165,6 +165,16 @@
+             {
+                 errno = ETIMEDOUT;
+                 return -1;
++            }
++            /* macOS wakes late, by up to a third of a short time. Asking for less and looking
++             * again, a few times over, ends on time; the caller does the looking. */
++            if (ns_timeout < 100000000 && ns_timeout > 50000)
++            {
++                int ret = os_sync_wait_on_address_with_timeout( (void *)addr, (uint64_t)val, 4,
++                                                                OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME,
++                                                                ns_timeout - ns_timeout / 4 );
++                if (ret == -1 && errno == ETIMEDOUT) errno = EINTR;
++                return ret;
+             }
+             return os_sync_wait_on_address_with_timeout( (void *)addr, (uint64_t)val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                          OS_CLOCK_MACH_ABSOLUTE_TIME, ns_timeout );
+@@ -2453,7 +2463,30 @@
+ #else
+     return STATUS_NO_YIELD_PERFORMED;
+ #endif
++}
++
++
++#ifdef __APPLE__
++/* macOS wakes a sleeping thread late, by up to half of the time it asked for, so that it can wake
++ * several together. A program that sleeps for a few milliseconds is keeping time, as a game does
++ * between two frames: a timer marked critical is on time. */
++static BOOL sleep_on_time( timeout_t ticks )
++{
++    struct thread_data *data = get_thread_data();
++    struct kevent64_s timer, event;
++    int ret;
++
++    if (ticks > TICKSPERSEC / 10) return FALSE;
++    if (data->timer_fd == -1 && (data->timer_fd = kqueue()) == -1) return FALSE;
++    EV_SET64( &timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, ticks * 100, 0, 0, 0 );
++    ret = kevent64( data->timer_fd, &timer, 1, &event, 1, 0, NULL );
++    /* the timer keeps running when a signal comes in between */
++    while (ret == -1 && errno == EINTR) ret = kevent64( data->timer_fd, NULL, 0, &event, 1, 0, NULL );
++    return ret == 1 && !(event.flags & EV_ERROR);
+ }
++#else
++static BOOL sleep_on_time( timeout_t ticks ) { return FALSE; }
++#endif
+ 
+ 
+ /******************************************************************
+@@ -2486,6 +2519,7 @@
+         struct timespec ts, rem;
+         timeout_t diff = -timeout->QuadPart;
+ 
++        if (sleep_on_time( diff )) return STATUS_SUCCESS;
+         ts.tv_sec  = diff / TICKSPERSEC;
+         ts.tv_nsec = (diff % TICKSPERSEC) * 100;
+         while (nanosleep( &ts, &rem ) == -1 && errno == EINTR)
+@@ -2501,7 +2535,7 @@
+             struct timespec ts;
+             NtQuerySystemTime( &now );
+             diff = when - now.QuadPart;
+-            if (diff <= 0) break;
++            if (diff <= 0 || sleep_on_time( diff )) break;
+             ts.tv_sec  = diff / TICKSPERSEC;
+             ts.tv_nsec = (diff % TICKSPERSEC) * 100;
+             if (nanosleep( &ts, NULL ) != -1 || errno != EINTR) break;
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1147,6 +1147,9 @@
+     close( data->wait_fd[1] );
+     close( data->reply_fd );
+     close( data->request_fd );
++#ifdef __APPLE__
++    close( data->timer_fd );
++#endif
+     pthread_exit( UIntToPtr(status) );
+ }
+ 
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -121,6 +121,9 @@
+     BOOL         allow_writes;      /* ThreadAllowWrites flags */
+     BOOL         suspend;           /* suspend on startup */
+     BOOL         filesys_redir;     /* WOW64_TLS_FILESYSREDIR before the TEB is created */
++#ifdef __APPLE__
++    int          timer_fd;          /* kqueue for short sleeps */
++#endif
+     pthread_t    pthread_id;        /* pthread thread id */
+     void        *jmp_buf;           /* setjmp buffer for exception handling */
+     void        *start;             /* thread entry point */
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3916,6 +3916,9 @@
+     data->wait_fd[0] = -1;
+     data->wait_fd[1] = -1;
+     data->alert_fd   = -1;
++#ifdef __APPLE__
++    data->timer_fd   = -1;
++#endif
+ #ifdef VALGRIND_STACK_REGISTER
+     VALGRIND_STACK_REGISTER( (char *)data + signal_stack_mask + 1, (char *)data + kernel_stack_size );
+ #endif
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -633,12 +633,30 @@
+         EV_SET( &ev[0], fd->unix_fd, EVFILT_READ, EV_DELETE, 0, 0, 0 );
+         EV_SET( &ev[1], fd->unix_fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0 );
+         kevent( kqueue_fd, ev, 2, NULL, 0, NULL );
++    }
++}
++
++/* wait for something to happen, or for the next timeout */
++static int wait_kqueue( struct kevent *events, int count, const struct timespec *ts )
++{
++#ifdef NOTE_CRITICAL
++    /* macOS comes back late from a plain timeout, by up to half of it, so that it can wake several
++     * processes together. Programs keep time with these: a timer marked critical is on time. */
++    struct kevent timer;
++
++    if (ts && (ts->tv_sec || ts->tv_nsec))
++    {
++        EV_SET( &timer, 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
++                ts->tv_sec * (intptr_t)1000000000 + ts->tv_nsec, NULL );
++        return kevent( kqueue_fd, &timer, 1, events, count, NULL );
+     }
++#endif
++    return kevent( kqueue_fd, NULL, 0, events, count, ts );
+ }
+ 
+ static inline void main_loop_epoll(void)
+ {
+-    int i, ret, timeout;
++    int i, j, ret, timeout;
+     struct timespec ts;
+     struct kevent events[128];
+ 
+@@ -651,9 +669,13 @@
+         if (!active_users) break;  /* last user removed by a timeout */
+         if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
+ 
+-        ret = kevent( kqueue_fd, NULL, 0, events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
++        ret = wait_kqueue( events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
+ 
+         set_current_time();
++
++        /* the timer has done its work by waking us */
++        for (i = j = 0; i < ret; i++) if (events[i].filter != EVFILT_TIMER) events[j++] = events[i];
++        if (ret > 0) ret = j;
+ 
+         /* put the events into the pollfd array first, like poll does */
+         for (i = 0; i < ret; i++)

@@ -1,0 +1,94 @@
+server: A relative mouse move starts where the cursor is when its turn comes.
+
+A program with a low-level mouse hook sees each of the mouse's messages before
+the cursor moves. For a relative move the server worked out the new place when
+the move arrived, from where the cursor was at that moment. With an earlier
+move still at the hook that was the old place: the second move didn't add to
+the first, it took its place. And when a program put the cursor back in the
+middle meanwhile, the way to the middle was added to the next move.
+
+A relative move, and a click without a place of its own, is now counted from
+where the cursor is when the hook gets it, and again when it comes back from
+there. Moves to a place are as they were.
+
+The Mac driver sent relative moves only while the cursor was held at an edge.
+With the next patch it does so for every program that looks around by the
+cursor. One that puts the cursor back every frame, next to a hook that takes 5
+ms for each move, then saw 172% of the hand's way, with jumps of 1,788 pixels;
+with this patch it sees 100% (Dec 21 2026).
+
+--- a/server/queue.c	2026-12-20 23:40:00
++++ b/server/queue.c	2026-12-21 02:03:23
+@@ -92,6 +92,9 @@
+     unsigned int           unique_id; /* unique id for nested hw message waits */
+     struct message_result *result;    /* result in sender queue */
+     bool                   mergeable; /* message can be coalesced if eligible for that */
++    bool                   relative;  /* mouse message without a place of its own */
++    int                    from_x;    /* cursor position its x and y were counted from */
++    int                    from_y;
+ };
+ 
+ struct timer
+@@ -939,6 +942,19 @@
+     list_remove( &result->sender_entry );
+     result->sender = NULL;
+     if (!result->receiver) free_result( result );
++}
++
++/* Meridian: a relative move or a click is counted from where the cursor is when its turn comes. When it was queued, a
++ * low-level hook may still have had an earlier one, and the program may have set the cursor since. */
++static void update_message_position( struct desktop *desktop, struct message *msg )
++{
++    desktop_shm_t *desktop_shm = desktop->shared;
++
++    if (!msg->relative) return;
++    msg->x += desktop_shm->cursor.x - msg->from_x;
++    msg->y += desktop_shm->cursor.y - msg->from_y;
++    msg->from_x = desktop_shm->cursor.x;
++    msg->from_y = desktop_shm->cursor.y;
+ }
+ 
+ /* store the message result in the appropriate structure */
+@@ -958,7 +974,10 @@
+         if (!error && result)  /* rejected by the hook */
+             free_message( res->hardware_msg );
+         else
++        {
++            update_message_position( res->desktop, res->hardware_msg );
+             queue_hardware_message( res->desktop, res->hardware_msg, 0 );
++        }
+ 
+         res->hardware_msg = NULL;
+     }
+@@ -1107,6 +1126,12 @@
+     {
+         set_error( STATUS_BUFFER_OVERFLOW );
+         return;
++    }
++    if (msg->type == MSG_HOOK_LL && result && result->hardware_msg)
++    {
++        update_message_position( result->desktop, result->hardware_msg );
++        msg->x = result->hardware_msg->x;
++        msg->y = result->hardware_msg->y;
+     }
+     reply->type   = msg->type;
+     reply->win    = msg->win;
+@@ -2181,7 +2206,7 @@
+     struct hw_msg_source source = { IMDT_MOUSE, origin };
+     lparam_t wparam = input->mouse.data << 16;
+     const POINT *raw = &empty_raw;
+-    int wait = 0, x, y;
++    int wait = 0, x, y, from_x = desktop_shm->cursor.x, from_y = desktop_shm->cursor.y;
+ 
+     static const unsigned int messages[] =
+     {
+@@ -2287,6 +2312,9 @@
+         msg->x         = x;
+         msg->y         = y;
+         msg->mergeable = !(flags & MOUSEEVENTF_MOVE_NOCOALESCE);
++        msg->relative  = !(input->mouse.flags & MOUSEEVENTF_ABSOLUTE);
++        msg->from_x    = messages[i] == WM_MOUSEMOVE ? from_x : x;  /* a button comes after the move */
++        msg->from_y    = messages[i] == WM_MOUSEMOVE ? from_y : y;
+         if (origin == IMO_INJECTED) msg_data->flags = LLMHF_INJECTED;
+ 
+         /* specify a sender only when sending the last message */

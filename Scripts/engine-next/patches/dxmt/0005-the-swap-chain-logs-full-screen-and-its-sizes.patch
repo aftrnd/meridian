@@ -1,0 +1,58 @@
+dxmt: The swap chain logs full screen and its sizes, with the time of day.
+
+When a game leaves full screen or changes size, nothing said so: DXMT logged
+"Setting display mode" (before it checks whether that mode is already the
+screen's, so also when nothing changes) and nothing on the way out. Far Far
+West started in exclusive full screen at 2560x1440 and had saved borderless
+5120x2880 by its next start, and no log showed when it changed (Dec 18 2026).
+
+Now SetFullscreenState, entering and leaving full screen, ResizeTarget and
+ResizeBuffers each log one line with the time of day (the helper patch 0004
+added), the sizes, and windowed or full screen. None of these is per frame.
+
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -278,6 +278,7 @@
+   STDMETHODCALLTYPE
+   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
+     Com<IDXGIOutput1> target;
++    Logger::info(str::format("DXGI: ", SwapChainLogTime(), " SetFullscreenState(", Fullscreen ? "TRUE" : "FALSE", ")"));
+ 
+     if (pTarget) {
+       DXGI_OUTPUT_DESC desc;
+@@ -351,6 +352,7 @@
+       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+     }
+ 
++    Logger::info(str::format("DXGI: ", SwapChainLogTime(), " in full screen, buffers ", desc_.Width, "x", desc_.Height));
+     return S_OK;
+   }
+   
+@@ -360,6 +362,8 @@
+     if (modeset_inprogress)
+       return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
+ 
++    Logger::info(str::format("DXGI: ", SwapChainLogTime(), " leaving full screen"));
++
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+ 
+     if (FAILED(RestoreDisplayMode(monitor_)))
+@@ -496,6 +500,9 @@
+       desc_.Width = Width;
+       desc_.Height = Height;
+     }
++    Logger::info(str::format("DXGI: ", SwapChainLogTime(), " ResizeBuffers ", desc_.Width, "x", desc_.Height,
++                             Width == 0 || Height == 0 ? " (the window's size)" : "",
++                             fullscreen_desc_.Windowed ? ", windowed" : ", in full screen"));
+     if (Format != DXGI_FORMAT_UNKNOWN) {
+       if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
+         desc_.Format = Format;
+@@ -612,6 +619,8 @@
+     if (!wsi::isWindow(hWnd))
+       return DXGI_ERROR_INVALID_CALL;
+ 
++    Logger::info(str::format("DXGI: ", SwapChainLogTime(), " ResizeTarget ", pDesc->Width, "x", pDesc->Height,
++                             fullscreen_desc_.Windowed ? ", windowed" : ", in full screen"));
+     std::unique_lock<dxmt::mutex> lock(mutex_);
+ 
+     // Promote display mode

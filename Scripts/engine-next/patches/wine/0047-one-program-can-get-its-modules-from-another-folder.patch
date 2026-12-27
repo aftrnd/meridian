@@ -1,0 +1,39 @@
+ntdll: One program can get its modules from another folder first.
+
+Direct3D 10 and 11 are DXMT's in this engine, and Direct3D 12 is Wine's own.
+Wine's d3d12.dll asks for something only Wine's own dxgi.dll has, so a game that
+knows nothing but Direct3D 12 gets no device (ANIMAL WELL: "failed to create
+D3D12 device"). Such a game needs Wine's own dxgi.dll, and no other game may
+have it.
+
+Wine searches its own folder first and WINEDLLPATH after it, so a module there
+cannot be replaced for one program. MERIDIAN_DLL_FOLDER=<name> puts the folder
+of that name beside Wine's own in front, for the program it is set for
+(patch 0007: MERIDIAN_UNIX_MERIDIAN_DLL_FOLDER in the program's own settings)
+and the programs that one starts. What the folder does not have comes from
+Wine's own as always.
+
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -294,14 +294,19 @@
+ 
+ static void set_dll_path(void)
+ {
+-    char *p, *path = getenv( "WINEDLLPATH" );
++    char *p, *path = getenv( "WINEDLLPATH" ), *folder = getenv( "MERIDIAN_DLL_FOLDER" );
+     int i, count = 0;
+ 
+     if (path) for (p = path, count = 1; *p; p++) if (*p == ':') count++;
+ 
+-    dll_paths = malloc( (count + 2) * sizeof(*dll_paths) );
++    dll_paths = malloc( (count + 3) * sizeof(*dll_paths) );
+     count = 0;
+ 
++    /* Meridian: one program can get other modules than all the others do: those in a
++     * folder beside Wine's own, which is searched first. A path is not taken. */
++    if (!build_dir && folder && *folder && !strchr( folder, '/' ) &&
++        asprintf( &p, "%.*s%s", (int)(strrchr( dll_dir, '/' ) + 1 - dll_dir), dll_dir, folder ) != -1)
++        dll_paths[count++] = p;
+     if (!build_dir) dll_paths[count++] = dll_dir;
+ 
+     if (path)

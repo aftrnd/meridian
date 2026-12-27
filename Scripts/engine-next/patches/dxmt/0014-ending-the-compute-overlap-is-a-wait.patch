@@ -1,0 +1,132 @@
+dxmt: Ending the compute overlap is a wait, even when it begins again at once.
+
+Between NvAPI_D3D11_BeginUAVOverlap and EndUAVOverlap, jobs that write the same
+buffers and textures run side by side, without the wait that D3D11 puts
+between them. Unreal Engine 5 works so on the cards of NVIDIA, AMD and Intel
+(r.D3D11.AutoFlushUAV, on unless set off). In NVIDIA's header, EndUAVOverlap
+"Re-enables driver synchronization between calls that access same UAVs"; and
+DXVK, at any change of the setting, makes the next barrier "even if the same
+set of flags is restored by that time" (ForceWriteAfterWriteSync). DXMT looked
+only at whether the overlap was on when each job came, so a program that ended
+the overlap and began it again between two jobs got no wait.
+
+Now a change of the setting makes the next barrier of each of the pass's sets,
+whatever the setting is by then: the wait between jobs in a compute pass, and
+in a render pass each of its three kinds on its own, since one does not stand
+in for another. Beginning the overlap again without ending it changes nothing.
+Only jobs in one pass are concerned: the overlap skips no waits between passes.
+
+500 jobs that each add 1 to what the one before left, 64 sums (Dec 20 2026, an
+x86_64 and an ARM64 program alike):
+
+                                                     sums right
+  without the overlap                                  64 of 64
+  all in one overlap                                    0 of 64, as asked
+  ended and begun again between each two, before        0 of 64
+  the same, now                                        64 of 64
+  begun again between each two, never ended             0 of 64: no wait
+
+45 jobs of 64 threads that write different parts of one buffer, a frame: 812
+to 814 us one after another, 35 us in the overlap. Before, the overlap took 19
+us: the frames ran into each other, the same missing wait at each
+EndUAVOverlap. The test is of compute passes; a render pass's three sets follow
+the same rule.
+
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -649,6 +649,8 @@
+   encoder_info->allocated_argbuf = gpu_buffer_;
+   encoder_info->allocated_argbuf_offset = offset;
+   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
++  // The overlap skips barriers within a pass alone.
++  intrapass_barrier_forced_ = 0;
+   encoder_current = encoder_info;
+   beginDepthBounds();
+ 
+@@ -674,6 +676,8 @@
+   encoder_info->allocated_argbuf = gpu_buffer_;
+   encoder_info->allocated_argbuf_offset = offset;
+   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
++  // The overlap skips barriers within a pass alone.
++  intrapass_barrier_forced_ = 0;
+   encoder_current = encoder_info;
+ 
+   currentFrameStatistics().compute_pass_count++;
+@@ -805,11 +809,12 @@
+   assert(encoder_current);
+   assert(encoder_current->type == EncoderType::Compute);
+   auto &barrier_state = encoder_current->barrier_state;
+-  if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
++  if (barrier_state.barrierSet & ~ignoredIntrapassBarriers(kForcedBarrierSet)) {
+     auto &cmd = encodeComputeCommand<wmtcmd_compute_memory_barrier>();
+     cmd.type = WMTComputeCommandMemoryBarrier;
+     cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+     barrier_state.barrierSet = 0;
++    intrapass_barrier_forced_ &= ~kForcedBarrierSet;
+   }
+ }
+ 
+@@ -828,25 +833,28 @@
+     return;
+   }
+   // Individual barriers
+-  if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
++  if (barrier_state.barrierSet & ~ignoredIntrapassBarriers(kForcedBarrierSet)) {
+     tile_barrier_cmd.dispatch();
+     barrier_state.barrierSet = 0;
++    intrapass_barrier_forced_ &= ~kForcedBarrierSet;
+   }
+-  if (barrier_state.barrierPreRasterSet & ~intrapass_barrier_control_bits_) {
++  if (barrier_state.barrierPreRasterSet & ~ignoredIntrapassBarriers(kForcedBarrierPreRasterSet)) {
+     auto &cmd = encodeRenderCommand<wmtcmd_render_memory_barrier>();
+     cmd.type = WMTRenderCommandMemoryBarrier;
+     cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+     cmd.stages_before = WMTRenderStagePreRaster;
+     cmd.stages_after = WMTRenderStagePreRaster;
+     barrier_state.barrierPreRasterSet = 0;
++    intrapass_barrier_forced_ &= ~kForcedBarrierPreRasterSet;
+   }
+-  if (barrier_state.barrierFragmentAfterPreRasterSet & ~intrapass_barrier_control_bits_) {
++  if (barrier_state.barrierFragmentAfterPreRasterSet & ~ignoredIntrapassBarriers(kForcedBarrierFragmentAfterPreRasterSet)) {
+     auto &cmd = encodeRenderCommand<wmtcmd_render_memory_barrier>();
+     cmd.type = WMTRenderCommandMemoryBarrier;
+     cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+     cmd.stages_before = WMTRenderStageFragment;
+     cmd.stages_after = WMTRenderStagePreRaster;
+     barrier_state.barrierFragmentAfterPreRasterSet = 0;
++    intrapass_barrier_forced_ &= ~kForcedBarrierFragmentAfterPreRasterSet;
+   }
+ }
+ 
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -820,6 +820,8 @@
+ 
+   void
+   setIntrapassBarrierControl(uint64_t control_bits) {
++    if (control_bits != intrapass_barrier_control_bits_)
++      intrapass_barrier_forced_ = kForcedBarrierSet | kForcedBarrierPreRasterSet | kForcedBarrierFragmentAfterPreRasterSet;
+     intrapass_barrier_control_bits_ = control_bits;
+   }
+ 
+@@ -946,7 +948,20 @@
+   WMT::Reference<WMT::Event> barrier_event_;
+   uint64_t barrier_index_ = 0;
+ 
++  // Hazards of these kinds are not waited for within a pass (BeginUAVOverlap).
+   uint64_t intrapass_barrier_control_bits_ = 0;
++  // The bits changed: the next barrier of each of the pass's sets is made, even
++  // if the same bits are back by then, as DXVK does. A bit for each set, cleared
++  // when its barrier is made: one set's barrier does not stand in for another's.
++  uint8_t intrapass_barrier_forced_ = 0;
++  static constexpr uint8_t kForcedBarrierSet = 1;
++  static constexpr uint8_t kForcedBarrierPreRasterSet = 2;
++  static constexpr uint8_t kForcedBarrierFragmentAfterPreRasterSet = 4;
++
++  uint64_t
++  ignoredIntrapassBarriers(uint8_t set) const {
++    return (intrapass_barrier_forced_ & set) ? 0 : intrapass_barrier_control_bits_;
++  }
+ 
+   // A depth range has been set: from then on every pass begins with none.
+   bool depth_bounds_used_ = false;

@@ -1,0 +1,119 @@
+wsi/metal: Stretch a swapchain of another size than the surface on request.
+
+A program may ask for its pictures to be stretched over a surface of another
+size (VkSwapchainPresentScalingCreateInfoKHR, VK_KHR_swapchain_maintenance1).
+The Metal surface said it could not ("TODO: support scaling"), and every
+vkQueuePresentKHR of a swapchain whose size is not the layer's answered
+VK_SUBOPTIMAL_KHR. A CAMetalLayer does stretch a drawable of another size over
+its bounds. So the surface says that it can, the layer is given that gravity
+when a swapchain asks for it, and such a swapchain's present is a success at
+any size. The other behaviors and the gravities stay unsupported.
+
+Wine asks for it when a game goes full screen below the screen's size: the
+swapchain has the size of the mode the game asked for, and its window covers
+the screen (Wine patch 0030 makes the request reach the driver). DXVK makes its
+swapchain again after a suboptimal present, which was once for every frame. A
+Direct3D 9 test program in full screen at 2560x1440 on a 5120x2880 screen,
+VSync on at 60 Hz, showed 28.5 frames a second before and 60.3 with both
+patches (Dec 21 2026).
+
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -130,9 +130,11 @@ wsi_metal_surface_get_capabilities2(VkIcdSurfaceBase *surface,
+       }
+ 
+       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
+-         /* TODO: support scaling */
++         /* A CAMetalLayer stretches a drawable of another size over its
++          * bounds. The other behaviors and the gravities are not supported.
++          */
+          VkSurfacePresentScalingCapabilitiesKHR *scaling = ext;
+-         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentScaling = VK_PRESENT_SCALING_STRETCH_BIT_KHR;
+          scaling->supportedPresentGravityX = 0;
+          scaling->supportedPresentGravityY = 0;
+          scaling->minScaledImageExtent = caps->surfaceCapabilities.minImageExtent;
+@@ -366,6 +368,10 @@ struct wsi_metal_swapchain {
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
+ 
++   /* VK_PRESENT_SCALING_STRETCH_BIT_KHR: the application asked for images of
++    * another size than the surface to be stretched over it. */
++   bool stretched;
++
+    struct wsi_metal_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+@@ -716,6 +722,11 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       wsi_metal_layer_present(&image->drawable);
+    }
+ 
++   /* A swapchain that is stretched over the surface on request matches it at
++    * any size. */
++   if (chain->stretched)
++      return VK_SUCCESS;
++
+    uint32_t width = 0u, height = 0u;
+    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+    bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
+@@ -892,6 +903,10 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    const bool immediate_mode =
+       pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
++   const VkSwapchainPresentScalingCreateInfoKHR *scaling =
++      vk_find_struct_const(pCreateInfo->pNext, SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR);
++   const bool stretched =
++      scaling && (scaling->scalingBehavior & VK_PRESENT_SCALING_STRETCH_BIT_KHR);
+ 
+    /* Non-software implementations need to work around a Metal bug
+     * when presenting through Metal4. This is accomplished through
+@@ -905,7 +920,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+       num_images, pCreateInfo->imageFormat, pCreateInfo->imageColorSpace,
+-      layer_opaque, immediate_mode, framebuffer_only);
++      layer_opaque, immediate_mode, framebuffer_only, stretched);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -950,6 +965,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+    chain->opaque_composition = opaque_composition;
++   chain->stretched = stretched;
+ 
+    chain->present_info = wsi_metal_create_present_info();
+    if (chain->present_info == NULL) {
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -27,7 +27,8 @@ VkResult
+ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+    uint32_t width, uint32_t height, uint32_t image_count,
+    VkFormat format, VkColorSpaceKHR color_space,
+-   bool enable_opaque, bool enable_immediate, bool framebuffer_only);
++   bool enable_opaque, bool enable_immediate, bool framebuffer_only,
++   bool stretch);
+ 
+ void
+ wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -146,7 +146,8 @@
+ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+    uint32_t width, uint32_t height, uint32_t image_count,
+    VkFormat format, VkColorSpaceKHR color_space,
+-   bool enable_opaque, bool enable_immediate, bool framebuffer_only)
++   bool enable_opaque, bool enable_immediate, bool framebuffer_only,
++   bool stretch)
+ {
+    @autoreleasepool {
+       MTLPixelFormat metal_format;
+@@ -169,6 +170,8 @@
+ 
+       metal_layer.maximumDrawableCount = image_count;
+       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
++      if (stretch)
++         metal_layer.contentsGravity = kCAGravityResize;
+       metal_layer.opaque = enable_opaque;
+       metal_layer.displaySyncEnabled = !enable_immediate;
+       metal_layer.pixelFormat = metal_format;

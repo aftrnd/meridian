@@ -1,0 +1,207 @@
+A vibration lasts as long as the program holds it.
+
+XInput and Windows.Gaming.Input say that a controller vibrates until the program
+changes it. Wine sends a vibration to its driver when its strength changes, and
+the driver ends each after a second, so that none goes on after its program has
+crashed. So a steady vibration, an engine or a drill, stopped after a second.
+Now both send it again every half second for as long as it is on, and the
+driver's second stays what it is for: once the program is gone, it ends.
+
+The released engine has the same fault, and Wine's main branch on Dec 22 2026.
+test/controller.c's ways "vibrate", "vibrate-wgi" and "leave" show it.
+
+--- a/dlls/windows.gaming.input/provider.c
++++ b/dlls/windows.gaming.input/provider.c
+@@ -42,6 +42,11 @@
+ 
+ static struct list provider_list = LIST_INIT( provider_list );
+ 
++/* A device ends a vibration by itself after its cutoff time, which is a second
++ * for Wine's own: so none goes on once its program is gone. A program's lasts
++ * until the program changes it, so it is sent again for as long as it is on. */
++#define VIBRATION_REPEAT_MS 500
++
+ struct provider
+ {
+     IWineGameControllerProvider IWineGameControllerProvider_iface;
+@@ -53,6 +58,8 @@
+     struct list entry;
+ 
+     struct WineGameControllerVibration vibration;
++    TP_TIMER *vibration_timer;
++    CRITICAL_SECTION cs;
+ 
+     char *report_buf;
+     PHIDP_PREPARSED_DATA preparsed;
+@@ -113,6 +120,13 @@
+ 
+     if (!ref)
+     {
++        if (impl->vibration_timer)
++        {
++            SetThreadpoolTimer( impl->vibration_timer, NULL, 0, 0 );
++            WaitForThreadpoolTimerCallbacks( impl->vibration_timer, TRUE );
++            CloseThreadpoolTimer( impl->vibration_timer );
++        }
++        DeleteCriticalSection( &impl->cs );
+         IDirectInputDevice8_Release( impl->dinput_device );
+         HidD_FreePreparsedData( impl->preparsed );
+         CloseHandle( impl->device );
+@@ -305,6 +319,16 @@
+     return S_OK;
+ }
+ 
++static void CALLBACK repeat_vibration( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
++{
++    struct provider *impl = context;
++
++    EnterCriticalSection( &impl->cs );
++    if (!HidD_SetOutputReport( impl->device, impl->report_buf, impl->caps.OutputReportByteLength ))
++        SetThreadpoolTimer( timer, NULL, 0, 0 );
++    LeaveCriticalSection( &impl->cs );
++}
++
+ static HRESULT WINAPI wine_provider_put_Vibration( IWineGameControllerProvider *iface, struct WineGameControllerVibration value )
+ {
+     struct provider *impl = impl_from_IWineGameControllerProvider( iface );
+@@ -317,7 +341,12 @@
+ 
+     TRACE( "iface %p, value %p.\n", iface, &value );
+ 
+-    if (!memcmp( &impl->vibration, &value, sizeof(value) )) return S_OK;
++    EnterCriticalSection( &impl->cs );
++    if (!memcmp( &impl->vibration, &value, sizeof(value) ))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return S_OK;
++    }
+     impl->vibration = value;
+ 
+     status = HidP_InitializeReportForID( HidP_Output, impl->haptics_report, preparsed, report_buf, report_len );
+@@ -346,6 +375,14 @@
+     ret = HidD_SetOutputReport( impl->device, report_buf, report_len );
+     if (!ret) WARN( "HidD_SetOutputReport failed with error %lu\n", GetLastError() );
+ 
++    if (impl->vibration_timer)
++    {
++        LARGE_INTEGER due = {.QuadPart = VIBRATION_REPEAT_MS * -10000};
++        BOOL on = ret && (value.rumble || value.buzz || value.left || value.right);
++        SetThreadpoolTimer( impl->vibration_timer, on ? (FILETIME *)&due : NULL, on ? VIBRATION_REPEAT_MS : 0, 0 );
++    }
++    LeaveCriticalSection( &impl->cs );
++
+     return S_OK;
+ }
+ 
+@@ -795,6 +832,8 @@
+ 
+     wcscpy( impl->device_path, device_path );
+     list_init( &impl->entry );
++    InitializeCriticalSection( &impl->cs );
++    impl->vibration_timer = CreateThreadpoolTimer( repeat_vibration, impl, NULL );
+     open_haptics_device( impl );
+ 
+     provider = &impl->IGameControllerProvider_iface;
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -55,6 +55,7 @@
+ {
+     XINPUT_CAPABILITIES caps;
+     XINPUT_VIBRATION vibration;
++    ULONGLONG vibration_time;
+     HANDLE device;
+     WCHAR device_path[MAX_PATH];
+     HANDLE read_event;
+@@ -92,6 +93,11 @@
+       0, 0, { (DWORD_PTR)(__FILE__ ": xinput_cs") }
+ };
+ 
++/* A device ends a vibration by itself after its cutoff time, which is a second
++ * for Wine's own: so none goes on once its program is gone. A program's lasts
++ * until the program changes it, so it is sent again for as long as it is on. */
++#define VIBRATION_REPEAT_MS 500
++
+ static struct xinput_controller controllers[XUSER_MAX_COUNT];
+ static HMODULE xinput_instance;
+ static HANDLE start_event;
+@@ -284,12 +290,17 @@
+     return TRUE;
+ }
+ 
++static BOOL is_vibration_on(const XINPUT_VIBRATION *state)
++{
++    return state->wLeftMotorSpeed || state->wRightMotorSpeed;
++}
++
+ static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATION *state)
+ {
+     ULONG report_len = controller->hid.caps.OutputReportByteLength;
+     PHIDP_PREPARSED_DATA preparsed = controller->hid.preparsed;
+     char *report_buf = controller->hid.output_report_buf;
+-    BOOL ret, update_rumble, update_buzz;
++    BOOL ret, update_rumble, update_buzz, repeat;
+     USHORT collection;
+     NTSTATUS status;
+     BYTE report_id;
+@@ -302,7 +313,9 @@
+     controller->vibration.wRightMotorSpeed = state->wRightMotorSpeed;
+ 
+     if (!controller->enabled) return ERROR_SUCCESS;
+-    if (!update_rumble && !update_buzz) return ERROR_SUCCESS;
++    repeat = is_vibration_on(state) && GetTickCount64() - controller->vibration_time >= VIBRATION_REPEAT_MS;
++    if (!update_rumble && !update_buzz && !repeat) return ERROR_SUCCESS;
++    controller->vibration_time = GetTickCount64();
+ 
+     report_id = controller->hid.haptics_report;
+     status = HidP_InitializeReportForID(HidP_Output, report_id, preparsed, report_buf, report_len);
+@@ -732,7 +745,7 @@
+ {
+     struct xinput_controller *devices[XUSER_MAX_COUNT + 1];
+     HANDLE events[XUSER_MAX_COUNT + 1];
+-    DWORD i, count = 1, ret = WAIT_TIMEOUT;
++    DWORD i, count = 1, timeout, ret = WAIT_TIMEOUT;
+     DEV_BROADCAST_DEVICEINTERFACE_W filter =
+     {
+         .dbcc_size = sizeof(DEV_BROADCAST_DEVICEINTERFACE_W),
+@@ -767,10 +780,17 @@
+ 
+         EnterCriticalSection(&xinput_cs);
+         if (ret < count - 1 && devices[ret]->device) read_controller_state(devices[ret]);
+-        for (count = 0, i = 0; i < XUSER_MAX_COUNT; ++i)
++        for (count = 0, timeout = 2000, i = 0; i < XUSER_MAX_COUNT; ++i)
+         {
+             if (controllers[i].device && controllers[i].enabled)
+             {
++                XINPUT_VIBRATION vibration = controllers[i].vibration;
++
++                if (is_vibration_on(&vibration))
++                {
++                    HID_set_state(controllers + i, &vibration);
++                    timeout = VIBRATION_REPEAT_MS / 2;
++                }
+                 devices[count] = controllers + i;
+                 events[count] = controllers[i].read_event;
+                 count++;
+@@ -779,7 +799,7 @@
+         events[count++] = update_event;
+         LeaveCriticalSection(&xinput_cs);
+     }
+-    while ((ret = MsgWaitForMultipleObjectsEx(count, events, 2000, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
++    while ((ret = MsgWaitForMultipleObjectsEx(count, events, timeout, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
+             ret == WAIT_TIMEOUT);
+ 
+     ERR("wait failed in the update thread, ret %lu, error %lu\n", ret, GetLastError());
+@@ -877,7 +897,13 @@
+     if (!controllers[index].device)
+         ret = ERROR_DEVICE_NOT_CONNECTED;
+     else
++    {
++        BOOL was_on = is_vibration_on(&controllers[index].vibration);
++
+         ret = HID_set_state(&controllers[index], vibration);
++        /* the update thread repeats it from now on */
++        if (!was_on && is_vibration_on(vibration)) SetEvent(update_event);
++    }
+     LeaveCriticalSection(&xinput_cs);
+ 
+     return ret;

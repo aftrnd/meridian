@@ -1,0 +1,54 @@
+ntdll: Give a 32-bit program the large address space when it is asked for.
+
+A 32-bit program has 2 GB of addresses unless its file says it can live with
+more (IMAGE_FILE_LARGE_ADDRESS_AWARE). Many old games do not say so and run out
+of room; players set the flag in the file by hand (the "4GB patch"). Fallout:
+New Vegas is one of them: FalloutNV.exe's header has characteristics 0x102.
+
+WINE_LARGE_ADDRESS_AWARE set to anything but 0, in the environment a program
+is started with, gives it the large space whatever its file says. Meridian sets
+it for every Wine process, and the engine it has shipped so far reads it; this
+is the same switch for this one. Without the variable nothing changes.
+
+Checked with run-space.sh: a program without the flag reaches 0x7FFEFFFF and can
+reserve 1,920 MB; with the variable set to 1 it reaches 0xFFFEFFFF and can
+reserve 3,968 MB, as a program with the flag does; set to 0, 2 GB again.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3928,7 +3928,17 @@
+ /* enable use of a large address space when allowed by the application */
+ static void set_large_address_space(void)
+ {
++    BOOL large = (main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
++    const char *asked;
++
+     if (is_machine_64bit( main_image_info.Machine )) return;
++
++    /* Meridian: a 32-bit program also gets the large space when whoever
++     * started it asks for that (WINE_LARGE_ADDRESS_AWARE set to anything but
++     * 0), whatever its file says. Many old games do not carry the flag and
++     * run out of room in 2 GB; players set it in the file by hand ("4GB
++     * patch"). Fallout: New Vegas is one of them. */
++    if (!large && (asked = getenv( "WINE_LARGE_ADDRESS_AWARE" )) && *asked && *asked != '0') large = TRUE;
+ 
+     if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386)
+     {
+@@ -3942,7 +3952,7 @@
+ 
+     if (is_win64)
+     {
+-        if (main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE)
++        if (large)
+         {
+             user_space_wow_limit = limit_4g - 1;
+             /* block a bit of top memory: some apps break if the entire high 2G is available */
+@@ -3954,7 +3964,7 @@
+             set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
+         }
+     }
+-    else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
++    else if (!large)
+     {
+         reserve_area( (void *)limit_2g, host_addr_space_limit );
+         return;

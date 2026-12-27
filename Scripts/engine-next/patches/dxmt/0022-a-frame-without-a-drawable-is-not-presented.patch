@@ -1,0 +1,53 @@
+dxmt: A frame for which macOS has no drawable is not presented.
+
+A window without a size, one that is hidden, or one on another Space can get no
+drawable from its layer. DXMT presented "nothing" then, and Metal answers that with
+abort() ("-[_MTLCommandBuffer presentDrawable:]: failed assertion `drawable must
+not be nil.'"). Wine catches the abort and the game goes on, but macOS's abort()
+has blocked every signal in every thread by then, and Wine stops threads with a
+signal: the game's next garbage collection, or its end, waited for ever.
+
+Such a frame is not shown now, and the work that waits for it goes on in order.
+
+Test: run-loose.sh presents (a window of 0 by 0, as a minimised one is on Windows:
+the program hung at its end). Alloy (its 0026 for DXMT) saw games stay frozen after
+they were switched away from, and named the missing drawable.
+
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1098,7 +1098,13 @@
+       );
+       auto t1 = clock::now();
+       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+-      if (data->after > 0)
++      if (!drawable) {
++        // The frame isn't shown, and what follows still waits for it.
++        auto encoder = cmdbuf.blitCommandEncoder();
++        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
++        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
++        encoder.endEncoding();
++      } else if (data->after > 0)
+         cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+       else
+         cmdbuf.presentDrawable(drawable);
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -168,6 +168,8 @@
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+   auto drawable = layer_.nextDrawable();
++  if (!drawable)
++    return drawable;
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -69,6 +69,7 @@
+   // Where the layer was on screen at the last synchronizeLayerProperties.
+   const WMTLayerGeometry &layerGeometry() const { return layer_geometry_; }
+ 
++  // Returns no drawable, and has encoded nothing, if the layer has none to give.
+   WMT::MetalDrawable encodeCommands(
+       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,

@@ -1,0 +1,24 @@
+ntdll: Don't look for impossible addresses in the map of ARM64EC code.
+
+RtlIsEcCode looks a page up in a bitmap that covers the 47 bits of address
+space a program has, without checking that the address is one of them. The
+unwinder asks it about return addresses. When a program's stack is damaged,
+the return address can be anything: the lookup read outside the map and
+faulted, handling that fault unwound the same stack and asked again, and so on
+until the stack was used up. The program was gone without its own handlers
+having run.
+
+With Wine's own ntdll/exception test for x86_64 programs, which makes such a
+stack on purpose, there was no output at all before and it runs on now
+(Dec 16 2026).
+
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1447,6 +1447,7 @@
+ {
+     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+     ULONG_PTR page = ptr / page_size;
++    if (ptr >> 47) return FALSE;  /* not a user address, the map ends here */
+     return (map[page / 64] >> (page & 63)) & 1;
+ }
+ 

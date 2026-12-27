@@ -1,0 +1,29 @@
+server: Keep a Mach port that arrives while another process is waited for.
+
+Every client sends its ports to one server port, and the server reads that
+port only while it handles a request that needs one (init_process_done
+first of all), blocking until the port it wants has arrived. A message read
+in that loop from a thread of some other process was dropped. When two
+processes start at the same moment their messages interleave, the second
+process's port is thrown away while the first is served, and the server then
+blocks forever in mach_msg_receive waiting for it. Every process of the
+bottle hangs with it.
+
+Seen Dec 14 2026 creating a bottle (wineboot and rundll32 each starting
+explorer.exe /desktop at once), and on demand by starting 30 programs
+together. The port is now stored on the thread it names, as it would have
+been had its own process been served first.
+
+--- a/server/mach.c	2026-12-14 20:15:56
++++ b/server/mach.c	2026-12-14 20:15:56
+@@ -201,7 +201,9 @@
+     if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+     if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
+ 
+-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
++    /* the port is kept for its own thread, whichever process is being waited for:
++     * several processes start at once, and their messages arrive in any order */
++    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED)
+     {
+         if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
+         mach_port_deallocate( mach_task_self(), port );

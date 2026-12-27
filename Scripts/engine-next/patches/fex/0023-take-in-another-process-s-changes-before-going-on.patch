@@ -1,0 +1,297 @@
+Windows: Take in what another process changed before the program goes on.
+
+When another process writes code into this one (launchers, overlays, mod
+loaders, trainers), it leaves a notice in a list, and the emulator throws the
+old translation away once it takes the notice in. It looked at the list when it
+compiled something, and in 32-bit programs when a system call began. A program
+that waits for the other one to be done, and then runs what it wrote, does
+neither: it ran the old code. test/reach.c has that case. With nothing else
+going on in the program, 298 of 300 pieces came out wrong in 64-bit programs and
+75 in 32-bit ones; on a busy Mac it happened with other threads running, too.
+
+Now the list is looked at whenever the program's code is entered: on the way
+back from native code in 64-bit programs, after a system call and before a
+callback in 32-bit ones. Without any notices that is two loads: a Vulkan call in
+a 32-bit program went from 19.0 to 19.3 ns, and in 64-bit ones no difference
+could be measured. A thread that finds the list empty while another one is still
+busy with what it took off it waits for that one.
+
+A thread that takes notices in has ntdll leave the emulator's own allocations
+out of it, as around every other notice. Otherwise it was told of those as well,
+and waited for a lock that it held itself (Dec 20 2026).
+
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -1,3 +1,4 @@
++.arch_extension rcpc
+ .text
+ .balign 16
+ 
+@@ -32,12 +33,61 @@ ExitToX64:
+   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+ 
+ enter_jit:
++  // Another process may have changed the code that runs next.
++  adrp x17, CrossProcessWork
++  add x17, x17, #:lo12:CrossProcessWork
++  ldr x16, [x17] // CrossProcessWork.First
++  ldapr w16, [x16]
++  add x17, x17, #0x8
++  ldapr w17, [x17] // CrossProcessWork.Busy
++  orr w16, w16, w17
++  cbnz w16, take_in_changes
++changes_taken_in:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   mov w16, #1
+   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
+   br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+ 
++  // Everything the x86 code may look at is kept: the integer registers that a call doesn't have to, and all of XMM0-15.
++take_in_changes:
++  mov x16, sp // Only 8-byte aligned in front of x86 code
++  sub x17, x16, #0x170
++  and sp, x17, #~15
++  stp x0, x1, [sp]
++  stp x2, x3, [sp, #0x10]
++  stp x4, x5, [sp, #0x20]
++  stp x6, x7, [sp, #0x30]
++  stp x8, x9, [sp, #0x40]
++  stp x10, x11, [sp, #0x50]
++  stp x12, x16, [sp, #0x60]
++  stp q0, q1, [sp, #0x70]
++  stp q2, q3, [sp, #0x90]
++  stp q4, q5, [sp, #0xb0]
++  stp q6, q7, [sp, #0xd0]
++  stp q8, q9, [sp, #0xf0]
++  stp q10, q11, [sp, #0x110]
++  stp q12, q13, [sp, #0x130]
++  stp q14, q15, [sp, #0x150]
++  bl "#TakeInChanges"
++  ldp x0, x1, [sp]
++  ldp x2, x3, [sp, #0x10]
++  ldp x4, x5, [sp, #0x20]
++  ldp x6, x7, [sp, #0x30]
++  ldp x8, x9, [sp, #0x40]
++  ldp x10, x11, [sp, #0x50]
++  ldp x12, x16, [sp, #0x60]
++  ldp q0, q1, [sp, #0x70]
++  ldp q2, q3, [sp, #0x90]
++  ldp q4, q5, [sp, #0xb0]
++  ldp q6, q7, [sp, #0xd0]
++  ldp q8, q9, [sp, #0xf0]
++  ldp q10, q11, [sp, #0x110]
++  ldp q12, q13, [sp, #0x130]
++  ldp q14, q15, [sp, #0x150]
++  mov sp, x16
++  b changes_taken_in
++
+   // Invoked by KiUserEmulationDispatcher after e.g. an NtContinue to x86 code
+ .global BeginSimulation
+ BeginSimulation:
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -32,6 +32,7 @@ $end_info$
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+ #include "Windows/Common/FEXUnixLib.h"
+ #include "Common/CallRetStack.h"
++#include "Common/CrossProcessWork.h"
+ #include "Common/JITGuardPage.h"
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
+@@ -78,6 +79,7 @@ extern uint64_t SyscallTable[];
+ extern uint64_t SyscallTableEnd[];
+ 
+ void* X64ReturnInstr; // See Module.S
++constinit FEX::Windows::CrossProcessWorkList CrossProcessWork;
+ uintptr_t NtDllBase;
+ 
+ // Exports on ARM64EC point to x64 fast forward sequences to allow for redirecting to the JIT if functions are hotpatched. This LUT is from their addresses to the relative addresses of the native code exports.
+@@ -175,16 +177,6 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
+   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+ }
+ 
+-// Another process that changes this one's memory leaves two notices, one from before the change and one from after. Whichever
+-// threads next come by take them in, often two different ones, so `ThreadCreationMutex` can't be held from one to the other
+-// as it is around a thread's own calls: only the notice from after takes it.
+-void ProcessCrossProcessWork() {
+-  auto& InCrossProcessWork = GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork;
+-  const bool Before = std::exchange(InCrossProcessWork, true);
+-  ProcessPendingCrossProcessEmulatorWork();
+-  InCrossProcessWork = Before;
+-}
+-
+ void LockForMemoryNotice(bool After) {
+   if (After == GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork) {
+     ThreadCreationMutex.lock();
+@@ -397,6 +389,25 @@ public:
+   }
+ };
+ 
++// Another process that changes this one's memory leaves two notices, one from before the change and one from after. Whichever
++// threads next come by take them in, often two different ones, so `ThreadCreationMutex` can't be held from one to the other
++// as it is around a thread's own calls: only the notice from after takes it.
++void ProcessCrossProcessWork() {
++  if (!CrossProcessWork.Pending()) {
++    return;
++  }
++  // ntdll would report the emulator's own allocations to it as well, and suspend this thread with the lock in its hands.
++  ScopedCallbackDisable Guard;
++  // Waits for a thread that is busy with it, too.
++  std::scoped_lock Lock(ThreadCreationMutex);
++  auto& InCrossProcessWork = GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork;
++  const bool Before = std::exchange(InCrossProcessWork, true);
++  CrossProcessWork.Busy = 1;
++  ProcessPendingCrossProcessEmulatorWork();
++  CrossProcessWork.Busy = 0;
++  InCrossProcessWork = Before;
++}
++
+ namespace Exception {
+ static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
+ static uintptr_t KiUserExceptionDispatcher;
+@@ -763,6 +774,10 @@ public:
+ };
+ } // namespace Exception
+ 
++extern "C" void TakeInChanges() {
++  ProcessCrossProcessWork();
++}
++
+ extern "C" void SyncThreadContext(CONTEXT* Context) {
+   ProcessCrossProcessWork();
+   auto* Thread = GetCPUArea().ThreadState();
+@@ -1270,6 +1285,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+ NTSTATUS ThreadInit() {
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
++  CrossProcessWork.Init(reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ChpeV2ProcessInfo->CrossProcessWorkList);
+   const auto CPUArea = GetCPUArea();
+ 
+   static constexpr size_t EmulatorStackSize = 0x40000;
+--- /dev/null
++++ b/Source/Windows/Common/CrossProcessWork.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace FEX::Windows {
++/**
++ * @brief The list in which other processes leave what they changed in this one's memory
++ *
++ * A program may run new code as soon as it hears of it, so this is looked at whenever the program's code is entered. A
++ * thread that finds the list empty still has to wait for one that took entries off it and isn't done with them.
++ */
++struct CrossProcessWorkList {
++  // `enter_jit` in ARM64EC/Module.S reads these two as well, in this order.
++  const std::atomic<uint32_t>* First {&None}; ///< The list's first entry, 0 without any
++  std::atomic<uint32_t> Busy {};              ///< A thread is taking entries in
++
++  void Init(uint64_t List) {
++    if (List) {
++      // Behind the list of free entries, each of them an offset and a counter.
++      First = reinterpret_cast<const std::atomic<uint32_t>*>(List + 8);
++    }
++  }
++
++  bool Pending() const {
++    return First->load(std::memory_order_acquire) || Busy.load(std::memory_order_acquire);
++  }
++
++private:
++  static constexpr std::atomic<uint32_t> None {};
++};
++} // namespace FEX::Windows
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -33,6 +33,7 @@ $end_info$
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+ #include "Windows/Common/FEXUnixLib.h"
+ #include "Common/CallRetStack.h"
++#include "Common/CrossProcessWork.h"
+ #include "Common/JITGuardPage.h"
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
+@@ -150,7 +151,9 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+-std::mutex ThreadCreationMutex;
++FEX::Windows::CrossProcessWorkList CrossProcessWork;
++
++std::recursive_mutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing.
+ // Adding or removing a thread also needs the context's code invalidation mutex: code invalidation walks this map
+ // with that one held, and not always with `ThreadCreationMutex` (`InvalidateGuestCodeRange`, from the JIT).
+@@ -176,9 +179,16 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
+ // threads next come by take them in, often two different ones, so `ThreadCreationMutex` can't be held from one to the other
+ // as it is around a thread's own calls: only the notice from after takes it.
+ void ProcessCrossProcessWork() {
++  if (!CrossProcessWork.Pending()) {
++    return;
++  }
++  // Waits for a thread that is busy with it, too.
++  std::scoped_lock Lock(ThreadCreationMutex);
+   auto& InCrossProcessWork = GetFrontendThreadData(GetTLS().ThreadState())->InCrossProcessWork;
+   const bool Before = std::exchange(InCrossProcessWork, true);
++  CrossProcessWork.Busy = 1;
+   Wow64ProcessPendingCrossProcessItems();
++  CrossProcessWork.Busy = 0;
+   InCrossProcessWork = Before;
+ }
+ 
+@@ -644,6 +654,7 @@ public:
+       Context::UnlockJITContext();
+       ProcessCrossProcessWork();
+       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
++      ProcessCrossProcessWork();
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     }
+@@ -831,6 +842,7 @@ void BTCpuThreadInit() {
+   static constexpr size_t DefaultWow64CS {4};
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
++  CrossProcessWork.Init(GetTLS().Wow64Info().CrossProcessWorkList);
+   Context::HandlerConfig->InitializeThread();
+   auto* Thread = CTX->CreateThread();
+ 
+@@ -977,6 +989,7 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+   TLS.EntryContext() = entry_context;
+   TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
+ 
++  ProcessCrossProcessWork();
+   Context::LockJITContext();
+   CTX->ExecuteThread(TLS.ThreadState());
+   Context::UnlockJITContext();
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -206,7 +206,7 @@ typedef struct __PEB {                    /* win32/win64 */
+   SIZE_T MinimumStackCommit;         /* 208/318 */
+   PVOID* FlsCallback;                /* 20c/320 */
+   LIST_ENTRY FlsListHead;            /* 210/328 */
+-  PRTL_BITMAP FlsBitmap;             /* 218/338 */
++  struct _CHPEV2_PROCESS_INFO* ChpeV2ProcessInfo; /* 218/338 */
+   ULONG FlsBitmapBits[4];            /* 21c/340 */
+   ULONG FlsHighIndex;                /* 22c/350 */
+   PVOID WerRegistrationData;         /* 230/358 */
+@@ -379,6 +379,16 @@ typedef struct _WOW64INFO {
+   USHORT EmulatedMachineType;
+ } WOW64INFO;
+ 
++/* equivalent of WOW64INFO, stored after the 64-bit PEB */
++typedef struct _CHPEV2_PROCESS_INFO {
++  ULONG Wow64ExecuteFlags;
++  USHORT NativeMachineType;
++  USHORT EmulatedMachineType;
++  HANDLE SectionHandle;
++  ULONGLONG CrossProcessWorkList;
++  void* unknown;
++} CHPEV2_PROCESS_INFO;
++
+ typedef struct _THREAD_BASIC_INFORMATION {
+   NTSTATUS ExitStatus;
+   PVOID TebBaseAddress;

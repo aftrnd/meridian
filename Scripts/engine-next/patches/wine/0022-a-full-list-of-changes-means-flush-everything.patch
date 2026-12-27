@@ -1,0 +1,97 @@
+ntdll, wow64, kernelbase: When the list of changes is full, flush everything.
+
+What one process changes in another one's memory goes into a list that the
+other's emulator takes in, about 400 entries long. When none was free, the entry
+was left out without a word, and the emulator went on running the old code: a
+loader that rewrote a thousand functions while the program waited left 744 of
+2,000 calls going to what was there before (test/reach.c).
+
+The list has a flag for that, which nothing set: throw all translated code away.
+It is set now. And the entries that are in the list are still taken in then, as
+they also say what the memory may be used for (Dec 20 2026).
+
+The flag is a bit in the place that holds the list's first entry. An entry that
+was added to an empty list with the flag set took the bit along as if it were
+the next entry, and whoever took the list in then followed it out of the list.
+
+--- a/dlls/kernelbase/memory.c	2026-12-11 15:55:57
++++ b/dlls/kernelbase/memory.c	2026-12-20 02:33:08
+@@ -93,6 +93,7 @@
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+ #endif
+ }
+ 
+--- a/dlls/ntdll/process.c	2026-12-11 15:55:57
++++ b/dlls/ntdll/process.c	2026-12-20 02:33:08
+@@ -440,7 +440,7 @@
+     do
+     {
+         prev.hdr = list->hdr;
+-        entry->next = prev.first;
++        entry->next = prev.first & ~CROSS_PROCESS_LIST_FLUSH;
+         new.first = ((char *)entry - (char *)list) | (prev.first & CROSS_PROCESS_LIST_FLUSH);
+         new.counter = prev.counter + 1;
+     } while (InterlockedCompareExchange64( &list->hdr, new.hdr, prev.hdr ) != prev.hdr);
+--- a/dlls/ntdll/signal_arm64ec.c	2026-12-20 02:33:07
++++ b/dlls/ntdll/signal_arm64ec.c	2026-12-20 02:33:08
+@@ -168,6 +168,7 @@
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+     NtUnmapViewOfSection( GetCurrentProcess(), list );
+     NtClose( section );
+     return TRUE;
+@@ -1001,17 +1002,7 @@
+     if (!list) return;
+     entry = RtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
+ 
+-    if (flush)
+-    {
+-        if (pFlushInstructionCacheHeavy) pFlushInstructionCacheHeavy( NULL, 0 );
+-        while (entry)
+-        {
+-            next = entry->next;
+-            RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+-            entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+-        }
+-        return;
+-    }
++    if (flush && pFlushInstructionCacheHeavy) pFlushInstructionCacheHeavy( NULL, 0 );
+ 
+     while (entry)
+     {
+--- a/dlls/wow64/syscall.c	2026-12-11 15:55:57
++++ b/dlls/wow64/syscall.c	2026-12-20 02:33:08
+@@ -1574,17 +1574,7 @@
+     if (!list) return;
+     entry = RtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
+ 
+-    if (flush)
+-    {
+-        if (pBTCpuFlushInstructionCacheHeavy) pBTCpuFlushInstructionCacheHeavy( NULL, 0 );
+-        while (entry)
+-        {
+-            next = entry->next;
+-            RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+-            entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+-        }
+-        return;
+-    }
++    if (flush && pBTCpuFlushInstructionCacheHeavy) pBTCpuFlushInstructionCacheHeavy( NULL, 0 );
+ 
+     while (entry)
+     {
+--- a/dlls/wow64/virtual.c	2026-12-11 15:55:57
++++ b/dlls/wow64/virtual.c	2026-12-20 02:33:08
+@@ -56,6 +56,7 @@
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+     NtUnmapViewOfSection( GetCurrentProcess(), list );
+     NtClose( section );
+     return TRUE;

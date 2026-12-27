@@ -1,0 +1,55 @@
+Take the display's colour profile from AppKit.
+
+DXGI's outputs are described when a game asks for them, and the description
+holds the display's primaries. DXMT had ColorSync make the profile for that,
+which opens the file, checks its digest and parses it: 0.35 ms each time.
+Three of four Unity games tried ask on every frame, on their main thread.
+AppKit keeps the same profile with each screen, and its documentation has it
+replaced when the display's changes.
+
+Asking again takes 0.015 ms now, and the answer is the same to the last digit
+(test/outputs.c). With nothing else holding them back (Dec 16 2026): Mountain
+229 to 254 frames a second, No, I'm not a Human 1,230 to 2,220, Am I Nima
+1,080 to 1,710, Gamble With Your Friends, which doesn't ask, unchanged.
+
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2379,15 +2379,21 @@
+   struct unixcall_generic_obj_ptr_noret *params = obj;
+   CGDirectDisplayID display_id = params->handle;
+   struct WMTDisplayDescription *desc_out = params->arg.ptr;
+-  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
++  @autoreleasepool {
++  NSScreen *screen = GetNSScreenForDisplayID(display_id);
++  // AppKit keeps every screen's profile and notices when it changes. ColorSync reads the file from disk and checks it
++  // for each call, which takes 0.4 ms, and a game may describe its output on every frame.
++  ColorSyncProfileRef profile = (ColorSyncProfileRef)[[screen colorSpace] colorSyncProfile];
+   ColorSyncProfileRef fallback = NULL;
++  if (profile)
++    CFRetain(profile);
++  else
++    profile = ColorSyncProfileCreateWithDisplayID(display_id);
+   if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
+     fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
+     if (fallback)
+       GetDisplayColorGamut(fallback, desc_out);
+   }
+-  @autoreleasepool {
+-  NSScreen *screen = GetNSScreenForDisplayID(display_id);
+   if (screen) {
+     desc_out->maximum_edr_color_component_value = [screen maximumExtendedDynamicRangeColorComponentValue];
+     desc_out->maximum_reference_edr_color_component_value =
+@@ -2398,12 +2404,12 @@
+     desc_out->maximum_edr_color_component_value = 1.0;
+     desc_out->maximum_reference_edr_color_component_value = 0.0;
+     desc_out->maximum_potential_edr_color_component_value = 1.0;
+-  }
+   }
+   if (profile)
+     CFRelease(profile);
+   if (fallback)
+     CFRelease(fallback);
++  }
+   return STATUS_SUCCESS;
+ }
+ 

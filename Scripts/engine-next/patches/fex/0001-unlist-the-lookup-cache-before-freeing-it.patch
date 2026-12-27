@@ -1,0 +1,32 @@
+FEXCore: Take a lookup cache off the overcommit list before freeing it.
+
+On Windows a thread's lookup cache is reserved memory that is committed as it
+is touched: the access faults, and OvercommitTracker commits the page if the
+address is on its list. An ending thread freed its cache first and took it
+off the list second. A thread starting in between can be given the very same
+addresses and list them, and the ending thread then strikes out the entry of
+the new one.
+
+The new thread's first lookup faults and nobody commits the page. The fault
+leaves FEX as if the program had made it, past the locks FEX holds at that
+point, which then stay held for good: the process hangs, at a full core or
+at none. Found with test/churn.c, whose threads come and go: 50 of 400 runs
+hung, 42 of 100 for a plain 32-bit program, and the address was missing from
+the list in each of the three looked into (Dec 15 2026). With this patch, 0
+of 1,449. Half a millisecond of delay between the two steps makes the old
+order hang every time and this one never. Looks like FEX issue 6073.
+
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -71,8 +71,10 @@
+ }
+ 
+ LookupCache::~LookupCache() {
+-  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
++  // Before the memory is freed: from then on another thread can be given the same range and mark it, and that mark
++  // must not be the one removed here.
+   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
++  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
+ 
+   // No need to free BlockLinks map.
+   // These will get freed when their memory allocators are deallocated.

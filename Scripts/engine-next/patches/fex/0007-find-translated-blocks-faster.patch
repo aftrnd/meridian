@@ -1,0 +1,324 @@
+LookupCache: Find translated blocks faster.
+
+Every indirect jump looks its target up in L1, a table per thread with one
+entry per slot. A miss goes through C++: a lock, a map, and then the time, to
+decide once a second whether L1 should double or halve. (L2, which would catch
+most misses in translated code, is off by default to save memory.) On Wine the
+time is a system call, and a miss took 160 ns. Three things made misses common:
+
+  - Two blocks that share a slot throw each other out every time. L1 starts
+    with 8192 entries and grew one step a second, so a thread ran its first
+    seconds with a crowded L1, and shrank again when the misses stopped.
+    Now L1 doubles after a sixteenth of its entries were thrown out, without
+    asking for the time, and stays at its size.
+  - The slot was the address's low bits. Functions start at multiples of 16 on
+    Windows, so they shared a sixteenth of the slots. Now bits 16 and up are
+    mixed in.
+  - Native code that calls into translated code (window procedures, comparison
+    functions, the start of a thread pool's work) never looked in L1 at all.
+
+Measured on an M-series Mac (Dec 15 2026): 4 million SetLastError/GetLastError
+calls, two blocks of which shared a slot, 352 ms before and 15 after. Native
+code calling a small x86 function 42 ns before, 9 after. Mono on one
+thread compiles 12% more methods in the same time.
+
+In a real game (Mountain, Unity) the main thread missed up to 53,000 times a
+second while it loaded and took 8 seconds to reach its final L1.
+
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -352,30 +352,6 @@
+           "Can potentially introduce more stutters."
+         ]
+       },
+-      "DynamicL1CacheIncreaseCountHeuristic": {
+-        "Type": "uint64",
+-        "Default": "250",
+-        "AffectsCodeGen": "false",
+-        "Desc": [
+-          "Threshold of lookups per second that the L1 dynamic cache should increase its size.",
+-          "Lower numbers means more aggressive scaling upward to the maximum size.",
+-          "Higher numbers means more conservative scaling, using less memory.",
+-          "Can potentially introduce stutters, more likely the higher the number.",
+-          "Don't have this number smaller than the decrease count!"
+-        ]
+-      },
+-      "DynamicL1CacheDecreaseCountHeuristic": {
+-        "Type": "uint64",
+-        "Default": "50",
+-        "AffectsCodeGen": "false",
+-        "Desc": [
+-          "Threshold of lookups per second that the L1 dynamic cache should decrease its size.",
+-          "The higher the number, the more aggressively it reduces the L1 cache size.",
+-          "Lower numbers means more conservative memory savings.",
+-          "Can potentially introduce more stutters, more likely the higher the number.",
+-          "Don't have this number larger than the increase count!"
+-        ]
+-      },
+       "UndefinedFlagAcidTest": {
+         "Type": "bool",
+         "Default": "false",
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
++#include "Interface/Core/LookupCache.h"
+ #include "Interface/Context/Context.h"
+ 
+ #include <FEXCore/Core/CoreState.h>
+@@ -676,6 +677,15 @@
+     // Fill in the predicate register for the x87 ldst SVE optimization.
+     ptrue(ARMEmitter::SubRegSize::i16Bit, PRED_X87_SVEOPT, ARMEmitter::PredicatePattern::SVE_VL5);
+   }
++}
++
++void Arm64Emitter::LoadL1EntryAddress(ARMEmitter::Register Dst, ARMEmitter::Register TmpReg, ARMEmitter::Register RipReg) {
++  eor(ARMEmitter::Size::i64Bit, Dst, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_ADDRESS_MIX_SHIFT);
++  // L1Mask is pre-shifted.
++  ldr(TmpReg.X(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++  and_(ARMEmitter::Size::i64Bit, Dst, TmpReg, Dst, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++  ldr(TmpReg.X(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++  add(ARMEmitter::Size::i64Bit, Dst, TmpReg, Dst);
+ }
+ 
+ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -149,6 +149,10 @@
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
++  // Loads the address of the L1 lookup cache entry for the guest address in RipReg, see LookupCache::GetL1Entry.
++  // Keeps the flags and RipReg.
++  void LoadL1EntryAddress(ARMEmitter::Register Dst, ARMEmitter::Register TmpReg, ARMEmitter::Register RipReg);
++
+   // Correlate an ARM register back to an x86 register index.
+   // Returning REG_INVALID if there was no mapping.
+   FEXCore::X86State::X86Reg GetX86RegRelationToARMReg(ARMEmitter::Register Reg);
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -132,13 +132,25 @@
+   // using the call-ret stack to avoid unbalancing it.
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
++  ARMEmitter::ForwardLabel NotReturning;
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotReturning);
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+   ret(TMP2);
+ 
++  // Native code calls the guest: a window procedure, a comparison function, a thread pool's work. The same few functions
++  // again and again, so look in L1 first, as ExitFunction does. Only the loop top handles TF.
++  (void)Bind(&NotReturning);
++  ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++  (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
++  LoadL1EntryAddress(TMP1, TMP2, EC_CALL_CHECKER_PC_REG);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++  sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, EC_CALL_CHECKER_PC_REG);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  br(TMP2);
++
+   // Enter JIT
+ #endif
+ 
+@@ -226,13 +238,7 @@
+       // If we've made it here then we have a real compiled block
+       {
+         // update L1 cache
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-        // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-        // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-        add(TMP1, TMP1, TMP2);
+-
++        LoadL1EntryAddress(TMP1, TMP2, RipReg);
+         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+ 
+         // Jump to the block
+@@ -508,17 +514,11 @@
+     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+ 
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+     if (rip_offset) {
+       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
+     }
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
+-
++    LoadL1EntryAddress(TMP1, TMP2, TMP3);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+ 
+     sub(TMP1, TMP1, TMP3);
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -203,13 +203,7 @@
+     }
+ 
+     // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
+-
++    LoadL1EntryAddress(TMP1, TMP2, RipReg);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+ 
+     // Note: sub+cbnz used over cmp+br to preserve flags.
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -166,6 +166,11 @@
+     uintptr_t GuestCode;
+   };
+ 
++  // An address finds its L1 entry by its low bits, with higher ones mixed in: most addresses looked up are the starts of
++  // functions, which are multiples of 16 and would share a sixteenth of the entries.
++  // Arm64Emitter::LoadL1EntryAddress is the same thing in the JIT.
++  constexpr static uint32_t L1_ADDRESS_MIX_SHIFT = 16;
++
+   LookupCache(FEXCore::Context::ContextImpl* CTX);
+   ~LookupCache();
+ 
+@@ -178,7 +183,7 @@
+ 
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = GetL1Entry(Address);
+     if (L1Entry.GuestCode == Address) {
+       return L1Entry.HostCode;
+     }
+@@ -223,7 +228,7 @@
+     }
+ 
+     if (HostPtr && DynamicL1Cache()) {
+-      UpdateDynamicL1Stats(Thread, Address, HostPtr);
++      GrowCrowdedL1(Thread, Address, HostPtr);
+     }
+ 
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
+@@ -231,53 +236,29 @@
+     return HostPtr;
+   }
+ 
+-  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+-    // If host pointer was found in L2 or L3, then add it to the counter.
+-    // Keeping track not L1 misses, but specifically L2/L3 hits.
+-    ++L2L3CacheHits;
++  // Two blocks that share an L1 entry throw each other out for as long as both are used, and each time is a trip through
++  // FindBlock where a hit is a few instructions. So L1 doubles once that has happened for a sixteenth of its entries. A block
++  // that is new to this thread and finds its entry free doesn't count: it misses once in an L1 of any size.
++  //
++  // It only counts: asking for the time here would cost more than the rest of the miss on hosts where that is a system call.
++  void GrowCrowdedL1(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
++    if (L1Evictions < CurrentL1Entries / 16 || CurrentL1Entries >= MAX_L1_ENTRIES) {
++      return;
++    }
++    L1Evictions = 0;
+ 
+-    const auto CurrentTime = std::chrono::system_clock::now();
+-    const auto Period = CurrentTime - LastPeriod;
+-    if (Period >= SamplePeriod) {
+-      // If larger than the sample period then check if we need to increase L1 cache size.
+-      const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
+-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
++    // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
++    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+ 
+-      if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+-        if (CurrentL1Entries < MAX_L1_ENTRIES) {
+-          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+-          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
++    CurrentL1Entries <<= 1;
++    L1PointerMask = CurrentL1Entries - 1;
+ 
+-          CurrentL1Entries <<= 1;
+-          L1PointerMask = CurrentL1Entries - 1;
++    // Update the thread's L1 pointer mask to increase how much cache it uses.
++    // Since we're in C-code, this is safe to update here.
++    Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+ 
+-          // Update the thread's L1 pointer mask to increase how much cache it uses.
+-          // Since we're in C-code, this is safe to update here.
+-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+-
+-          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
+-          AddL1Entry(GuestAddress, HostCode);
+-        }
+-      } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
+-        if (CurrentL1Entries > MIN_L1_ENTRIES) {
+-          CurrentL1Entries >>= 1;
+-          L1PointerMask = CurrentL1Entries - 1;
+-
+-          // Madvise the entries that we are dropping. Gives the memory back to the OS.
+-          LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+-          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+-          FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+-
+-          // Update the thread's L1 pointer mask to increase how much cache it uses.
+-          // Since we're in C-code, this is safe to update here.
+-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+-        }
+-      }
+-
+-      // Update Last period to start again.
+-      LastPeriod = CurrentTime;
+-      L2L3CacheHits = 0;
+-    }
++    // The entry that was just cached is gone with the others. Add it back.
++    AddL1Entry(GuestAddress, HostCode);
+   }
+ 
+   GuestToHostMap* Shared = nullptr;
+@@ -310,7 +291,7 @@
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = GetL1Entry(Address);
+     if (L1Entry.GuestCode == Address) {
+       L1Entry.GuestCode = 0;
+       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+@@ -389,8 +370,15 @@
+   }
+ 
+ private:
++  LookupCacheEntry& GetL1Entry(uint64_t GuestAddress) const {
++    return reinterpret_cast<LookupCacheEntry*>(L1Pointer)[(GuestAddress ^ (GuestAddress >> L1_ADDRESS_MIX_SHIFT)) & L1PointerMask];
++  }
++
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
++    auto& L1Entry = GetL1Entry(GuestAddress);
++    if (L1Entry.GuestCode && L1Entry.GuestCode != GuestAddress) {
++      ++L1Evictions;
++    }
+     L1Entry.GuestCode = GuestAddress;
+     L1Entry.HostCode = HostCode;
+   }
+@@ -475,11 +463,8 @@
+   uint64_t VirtualMemSize {};
+ 
+   size_t CurrentL1Entries = MIN_L1_ENTRIES;
+-  uint64_t L2L3CacheHits {};
+-  std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
+-  constexpr static std::chrono::seconds SamplePeriod {1};
+-  FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+-  FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
++  // How often a block took its L1 entry from another one since L1 last grew.
++  size_t L1Evictions {};
+ 
+   FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
+   FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);

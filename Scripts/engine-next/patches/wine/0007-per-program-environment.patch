@@ -1,0 +1,179 @@
+kernelbase, ntdll: Settings for one program, its Unix side included.
+
+The x86_64 engine's patch 0008, for Wine 12, and the piece of ntdll it needs.
+Steam starts every game with its own environment, so a setting for one game
+(FEX's switches, DXMT's options) has to come from somewhere else:
+HKCU\Software\Wine\AppDefaults\<app.exe>\Environment.
+
+Wine keeps a program's Windows environment and the Unix environment of its
+process apart. What macOS reads for itself, such as Metal's performance HUD,
+needs the second, and upstream passes on WINEDEBUG alone. A name that starts
+with MERIDIAN_UNIX_ now reaches it, without the prefix.
+
+--- a/dlls/kernelbase/process.c	2026-12-15 19:22:36
++++ b/dlls/kernelbase/process.c	2026-12-15 19:23:03
+@@ -27,6 +27,7 @@
+ #include "winnls.h"
+ #include "wincontypes.h"
+ #include "winternl.h"
++#include "winreg.h"
+ #include "processsnapshot.h"
+ 
+ #include "kernelbase.h"
+@@ -136,6 +137,62 @@
+ 
+ 
+ /***********************************************************************
++ *           create_app_environment
++ *
++ * Meridian: HKCU\Software\Wine\AppDefaults\<app.exe>\Environment lists
++ * variables for that executable, set over the environment it would otherwise
++ * get. Steam starts every game with steam.exe's environment, so this is how
++ * one game gets its own settings. Names prefixed MERIDIAN_UNIX_ also reach the
++ * Unix environment, without the prefix (ntdll's spawn_process).
++ * Returns a heap block, or NULL when the executable has no such key.
++ */
++static WCHAR *create_app_environment( const WCHAR *imagepath, const WCHAR *env )
++{
++    const WCHAR *name = wcsrchr( imagepath, '\\' );
++    WCHAR keyname[MAX_PATH + 64], valname[256], value[4096];
++    UNICODE_STRING nameW, valueW;
++    DWORD i, name_len, value_len, type;
++    WCHAR *ret = NULL;
++    LSTATUS status;
++    HKEY key;
++
++    name = name ? name + 1 : imagepath;
++    if (lstrlenW( name ) >= MAX_PATH) return NULL;
++    lstrcpyW( keyname, L"Software\\Wine\\AppDefaults\\" );
++    lstrcatW( keyname, name );
++    lstrcatW( keyname, L"\\Environment" );
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, keyname, 0, KEY_QUERY_VALUE, &key )) return NULL;
++
++    if (env)
++    {
++        const WCHAR *p = env;
++        SIZE_T size;
++
++        while (*p) p += lstrlenW( p ) + 1;
++        size = (p - env + 1) * sizeof(WCHAR);
++        if ((ret = RtlAllocateHeap( GetProcessHeap(), 0, size ))) memcpy( ret, env, size );
++    }
++    else RtlCreateEnvironment( TRUE, &ret );
++
++    for (i = 0; ret; i++)
++    {
++        name_len = ARRAY_SIZE( valname );
++        value_len = sizeof(value) - sizeof(WCHAR);
++        status = RegEnumValueW( key, i, valname, &name_len, NULL, &type, (BYTE *)value, &value_len );
++        if (status == ERROR_NO_MORE_ITEMS) break;
++        if (status || type != REG_SZ) continue;
++        value[value_len / sizeof(WCHAR)] = 0;
++        RtlInitUnicodeString( &nameW, valname );
++        RtlInitUnicodeString( &valueW, value );
++        TRACE( "%s: %s=%s\n", debugstr_w(name), debugstr_w(valname), debugstr_w(value) );
++        RtlSetEnvironmentVariable( &ret, &nameW, &valueW );
++    }
++    RegCloseKey( key );
++    return ret;
++}
++
++
++/***********************************************************************
+  *           create_process_params
+  */
+ static RTL_USER_PROCESS_PARAMETERS *create_process_params( const WCHAR *filename, const WCHAR *cmdline,
+@@ -145,7 +202,7 @@
+     RTL_USER_PROCESS_PARAMETERS *params;
+     UNICODE_STRING imageW, curdirW, cmdlineW, titleW, desktopW, runtimeW, newdirW;
+     WCHAR imagepath[MAX_PATH];
+-    WCHAR *envW = env;
++    WCHAR *envW = env, *app_envW;
+ 
+     if (!GetLongPathNameW( filename, imagepath, MAX_PATH )) lstrcpynW( imagepath, filename, MAX_PATH );
+     if (!GetFullPathNameW( imagepath, MAX_PATH, imagepath, NULL )) lstrcpynW( imagepath, filename, MAX_PATH );
+@@ -162,6 +219,12 @@
+             MultiByteToWideChar( CP_ACP, 0, env, e - (char *)env, envW, lenW );
+     }
+ 
++    if ((app_envW = create_app_environment( imagepath, envW )))
++    {
++        if (envW != env) RtlFreeHeap( GetProcessHeap(), 0, envW );
++        envW = app_envW;
++    }
++
+     newdirW.Buffer = NULL;
+     if (cur_dir)
+     {
+--- a/dlls/ntdll/unix/process.c	2026-12-15 19:22:36
++++ b/dlls/ntdll/unix/process.c	2026-12-15 19:23:03
+@@ -331,6 +331,43 @@
+     }
+     ptr++;
+     return (ptr - params->Environment) * sizeof(WCHAR);
++}
++
++
++/***********************************************************************
++ *           get_unix_environment
++ *
++ * Meridian: the variables a program passes to the Unix side of a process it
++ * starts. Wine keeps the two environments apart, WINEDEBUG excepted, so what
++ * macOS itself reads (Metal's settings) could not be set for one program.
++ * MERIDIAN_UNIX_<name>=<value> in the Windows environment becomes
++ * <name>=<value> in the new process. Returns a malloc'ed list ending in NULL.
++ */
++static char **get_unix_environment( const RTL_USER_PROCESS_PARAMETERS *params )
++{
++    static const WCHAR prefixW[] = {'M','E','R','I','D','I','A','N','_','U','N','I','X','_',0};
++    const unsigned int prefix_len = ARRAY_SIZE( prefixW ) - 1;
++    const WCHAR *ptr;
++    unsigned int count = 0;
++    char **ret;
++
++    for (ptr = params->Environment; *ptr; ptr += wcslen(ptr) + 1)
++        if (!wcsncmp( ptr, prefixW, prefix_len )) count++;
++    if (!count || !(ret = malloc( (count + 1) * sizeof(*ret) ))) return NULL;
++
++    count = 0;
++    for (ptr = params->Environment; *ptr; ptr += wcslen(ptr) + 1)
++    {
++        const WCHAR *var = ptr + prefix_len;
++        DWORD len;
++
++        if (wcsncmp( ptr, prefixW, prefix_len )) continue;
++        len = wcslen( var ) * 3 + 1;
++        if (!(ret[count] = malloc( len ))) break;
++        ntdll_wcstoumbs( var, wcslen(var) + 1, ret[count++], len, FALSE );
++    }
++    ret[count] = NULL;
++    return ret;
+ }
+ 
+ 
+@@ -405,7 +442,7 @@
+     NTSTATUS status = STATUS_SUCCESS;
+     int stdin_fd = -1, stdout_fd = -1;
+     pid_t pid;
+-    char **argv;
++    char **argv, **unix_env = get_unix_environment( params ), **var;
+ 
+     if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
+         isatty(0) && is_unix_console_handle( params->hStdInput ))
+@@ -434,6 +471,7 @@
+             if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+ 
+             if (winedebug) putenv( winedebug );
++            for (var = unix_env; var && *var; var++) putenv( *var );
+             if (unixdir != -1)
+             {
+                 fchdir( unixdir );
+@@ -460,6 +498,8 @@
+ 
+     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
++    for (var = unix_env; var && *var; var++) free( *var );
++    free( unix_env );
+     return status;
+ }
+ 

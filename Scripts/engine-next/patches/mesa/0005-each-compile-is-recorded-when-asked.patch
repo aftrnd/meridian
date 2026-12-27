@@ -1,0 +1,368 @@
+kk: Record each compile and each commit, when a recording of the frames is being made.
+
+A game that stands still for a moment at something new is very often waiting
+for a shader, and a game that is slow all the time may be waiting for the GPU.
+To see either, the times of the compiles and of the GPU's work have to lie
+next to the times of the frames. Wine's recorder of acquires and presents
+(Wine patch 0031, MERIDIAN_VK_FRAME_LOG) leaves the name of its file in
+MERIDIAN_VK_FRAME_LOG_FILE. When that is set, a line is added there:
+
+- for each library (L) and each render (R) and compute (C) pipeline Metal is
+  asked for, and for each whole compile of a pipeline's shaders in the driver
+  (K, which has those inside it): when, in ns of the uptime clock, how long it
+  took, the thread, and whether it succeeded;
+- for each commit (G), when the GPU has done it: when the GPU began, how long
+  it worked, the thread, the render passes, draws, compute passes and
+  dispatches and copies made since the commit before, and when it was
+  committed.
+
+One write for a line, to a file opened for appending, so lines of several
+threads and of both libraries stay whole. Without the variable nothing is
+opened, and a compile, a commit, a pass and a draw each cost one test.
+
+Read with presents.py.
+
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_command_queue.h"
++#include "mtl_compiler.h"
+ 
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
+@@ -25,9 +26,14 @@
+ {
+    @autoreleasepool {
+       MTL4CommitOptions* opt = (MTL4CommitOptions *)options;
++      /* For a recording of frames: what this commit holds, and when it is made. */
++      uint64_t committed = mtl_compile_log_now();
++      struct mtl_log_counts counts = mtl_compile_log_take_counts();
+       [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+          @autoreleasepool {
+             NSError *error = feedback.error;
++            if (committed)
++               mtl_compile_log_commit(committed, feedback.GPUStartTime, feedback.GPUEndTime, counts);
+             struct mtl_feedback_data feedback_data = (struct mtl_feedback_data){
+                .user_data = data,
+                .error_message =
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -18,6 +18,28 @@
+ /* Compiler */
+ mtl_compiler *mtl_new_compiler(mtl_device *device);
+ 
++/* A recording of compiles, when one is being made (mtl_compiler.m). */
++uint64_t mtl_compile_log_now(void);
++void mtl_compile_log_line(char what, uint64_t start, bool ok);
++
++/* The same recording counts what goes into each commit: render passes, draws,
++ * compute passes and what those do (dispatches and copies), and writes a line
++ * for the commit when the GPU has done it. */
++enum mtl_log_count {
++   MTL_LOG_RENDER_PASS,
++   MTL_LOG_DRAW,
++   MTL_LOG_COMPUTE_PASS,
++   MTL_LOG_COMPUTE_WORK,
++   MTL_LOG_COUNTS,
++};
++struct mtl_log_counts {
++   uint32_t of[MTL_LOG_COUNTS];
++};
++void mtl_compile_log_count(enum mtl_log_count what);
++struct mtl_log_counts mtl_compile_log_take_counts(void);
++void mtl_compile_log_commit(uint64_t committed, double gpu_start,
++                            double gpu_end, struct mtl_log_counts counts);
++
+ /* Library */
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -13,6 +13,97 @@
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
+ 
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++/* MERIDIAN_VK_FRAME_LOG_FILE=<file>: a line is added there for each library (L)
++ * and each render (R) and compute (C) pipeline Metal is asked for, and for each
++ * whole compile of a pipeline's shaders in the driver (K, which has those
++ * inside it): when, in ns of the uptime clock, how long it took, the thread,
++ * and whether it succeeded. And a line for each commit (G): when the GPU began
++ * it, how long it worked on it, the thread, the render passes, draws, compute
++ * passes and dispatches and copies in it, and when it was committed. Wine's
++ * recorder of acquires and presents makes the file and sets the variable, so a
++ * frame that took long can be laid next to what was compiled in it and to what
++ * the GPU had to do for it. */
++static int compile_log_fd = -1;
++static bool compile_log_on;
++static _Atomic uint32_t compile_log_counts[MTL_LOG_COUNTS];
++static pthread_once_t compile_log_once = PTHREAD_ONCE_INIT;
++
++static void
++compile_log_open(void)
++{
++   const char *path = getenv("MERIDIAN_VK_FRAME_LOG_FILE");
++   if (path && path[0])
++      compile_log_fd = open(path, O_WRONLY | O_APPEND);
++   compile_log_on = compile_log_fd != -1;
++}
++
++uint64_t
++mtl_compile_log_now(void)
++{
++   pthread_once(&compile_log_once, compile_log_open);
++   return compile_log_fd == -1 ? 0 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++void
++mtl_compile_log_line(char what, uint64_t start, bool ok)
++{
++   char line[96];
++   uint64_t thread;
++
++   if (compile_log_fd == -1)
++      return;
++   pthread_threadid_np(NULL, &thread);
++   int len = snprintf(line, sizeof(line), "%c\t%llu\t%llu\t%llu\t%d\n", what,
++                      (unsigned long long)start,
++                      (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start),
++                      (unsigned long long)thread, ok);
++   if (write(compile_log_fd, line, len) == -1)
++      compile_log_fd = -1;
++}
++
++void
++mtl_compile_log_count(enum mtl_log_count what)
++{
++   if (compile_log_on)
++      atomic_fetch_add_explicit(&compile_log_counts[what], 1, memory_order_relaxed);
++}
++
++struct mtl_log_counts
++mtl_compile_log_take_counts(void)
++{
++   struct mtl_log_counts counts;
++   for (unsigned i = 0; i < MTL_LOG_COUNTS; i++)
++      counts.of[i] = atomic_exchange_explicit(&compile_log_counts[i], 0, memory_order_relaxed);
++   return counts;
++}
++
++void
++mtl_compile_log_commit(uint64_t committed, double gpu_start, double gpu_end,
++                       struct mtl_log_counts counts)
++{
++   char line[160];
++   uint64_t thread;
++
++   if (compile_log_fd == -1)
++      return;
++   pthread_threadid_np(NULL, &thread);
++   int len = snprintf(line, sizeof(line), "G\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%u\t%llu\n",
++                      (unsigned long long)(gpu_start * 1e9),
++                      (unsigned long long)((gpu_end - gpu_start) * 1e9),
++                      (unsigned long long)thread, counts.of[MTL_LOG_RENDER_PASS],
++                      counts.of[MTL_LOG_DRAW], counts.of[MTL_LOG_COMPUTE_PASS],
++                      counts.of[MTL_LOG_COMPUTE_WORK], (unsigned long long)committed);
++   if (write(compile_log_fd, line, len) == -1)
++      compile_log_fd = -1;
++}
++
+ /* Compiler */
+ mtl_compiler *
+ mtl_new_compiler(mtl_device *device)
+@@ -54,7 +145,9 @@
+       desc.options = opts;
+ 
+       NSError *error;
++      uint64_t start = mtl_compile_log_now();
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++      mtl_compile_log_line('L', start, lib != nil);
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
+@@ -92,8 +185,10 @@
+       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+       NSError *error;
++      uint64_t start = mtl_compile_log_now();
+       id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
+                                                                                    error:&error];
++      mtl_compile_log_line('C', start, pipeline != nil);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
+@@ -192,8 +287,10 @@
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
+       NSError *error = nil;
++      uint64_t start = mtl_compile_log_now();
+       id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
+                                                                                  error:&error];
++      mtl_compile_log_line('R', start, pipeline != nil);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_encoder.h"
++#include "mtl_compiler.h"
+ 
+ #include <Metal/MTL4CommandBuffer.h>
+ #include <Metal/MTL4ComputeCommandEncoder.h>
+@@ -123,6 +124,7 @@
+ mtl_compute_encoder *
+ mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_PASS);
+    @autoreleasepool {
+       id<MTL4CommandBuffer> cmd_buf = (id<MTL4CommandBuffer>)cmd_buffer;
+       return [[cmd_buf computeCommandEncoder] retain];
+@@ -135,6 +137,7 @@
+                                mtl_buffer *dst_buf, size_t dst_offset,
+                                size_t size)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+       id<MTLBuffer> mtl_src_buffer = (id<MTLBuffer>)src_buf;
+@@ -147,6 +150,7 @@
+ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
+                                 struct mtl_buffer_image_copy *data)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       const MTLSize size = MTLSizeMake(data->image_size.x, data->image_size.y, data->image_size.z);
+       const MTLOrigin origin = MTLOriginMake(data->image_origin.x, data->image_origin.y, data->image_origin.z);
+@@ -170,6 +174,7 @@
+ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
+                                 struct mtl_buffer_image_copy *data)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       const MTLSize size = MTLSizeMake(data->image_size.x, data->image_size.y, data->image_size.z);
+       const MTLOrigin origin = MTLOriginMake(data->image_origin.x, data->image_origin.y, data->image_origin.z);
+@@ -197,6 +202,7 @@
+                                  mtl_texture *dst_tex_handle, size_t dst_slice,
+                                  size_t dst_level, struct mtl_origin dst_origin)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       MTLOrigin mtl_src_origin = MTLOriginMake(src_origin.x, src_origin.y, src_origin.z);
+       MTLSize mtl_src_size = MTLSizeMake(src_size.x, src_size.y, src_size.z);
+@@ -252,6 +258,7 @@
+ mtl_dispatch_threads(mtl_compute_encoder *encoder,
+                      struct mtl_size grid_size, struct mtl_size local_size)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+       MTLSize thread_count = MTLSizeMake(grid_size.x, grid_size.y, grid_size.z);
+@@ -267,6 +274,7 @@
+                                                uint64_t addr,
+                                                struct mtl_size local_size)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+       MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x,
+@@ -281,6 +289,7 @@
+ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
+                                           uint64_t addr)
+ {
++   mtl_compile_log_count(MTL_LOG_COMPUTE_WORK);
+    @autoreleasepool {
+       id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+       [enc dispatchThreadsWithIndirectBuffer:addr];
+@@ -303,6 +312,7 @@
+ mtl_new_render_command_encoder_with_descriptor(
+    mtl_command_buffer *command_buffer, mtl_render_pass_descriptor *descriptor)
+ {
++   mtl_compile_log_count(MTL_LOG_RENDER_PASS);
+    @autoreleasepool {
+       id<MTL4CommandBuffer> cmd = (id<MTL4CommandBuffer>)command_buffer;
+       MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+@@ -456,6 +466,7 @@
+                     uint32_t vertexCount, uint32_t instanceCount,
+                     uint32_t baseInstance)
+ {
++   mtl_compile_log_count(MTL_LOG_DRAW);
+    @autoreleasepool {
+       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+       MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
+@@ -472,6 +483,7 @@
+                             uint32_t instance_count, int32_t base_vertex,
+                             uint32_t base_instance)
+ {
++   mtl_compile_log_count(MTL_LOG_DRAW);
+    @autoreleasepool {
+       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+       MTLIndexType ndx_type = (MTLIndexType)index_type;
+@@ -492,6 +504,7 @@
+                              enum mtl_primitive_type primitve_type,
+                              uint64_t addr)
+ {
++   mtl_compile_log_count(MTL_LOG_DRAW);
+    @autoreleasepool {
+       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+       [enc drawPrimitives:(MTLPrimitiveType)primitve_type indirectBuffer:addr];
+@@ -506,6 +519,7 @@
+                                      uint64_t index_buffer_length,
+                                      uint64_t addr)
+ {
++   mtl_compile_log_count(MTL_LOG_DRAW);
+    @autoreleasepool {
+       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+       MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1702,7 +1702,16 @@
+    gs->info.outputs_written &= ~VARYING_BIT_PRIMITIVE_ID;
+    gs->info.outputs_written |= BITFIELD64_BIT(slot);
+ }
++
++static VkResult
++kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
++                       struct vk_shader_compile_info *infos,
++                       const struct vk_graphics_pipeline_state *state,
++                       const struct vk_features *enabled_features,
++                       const VkAllocationCallbacks *pAllocator,
++                       struct vk_shader **shaders_out);
+ 
++/* The whole of a compile, for a recording of them (mtl_compiler.m). */
+ static VkResult
+ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader_compile_info *infos,
+@@ -1711,6 +1720,22 @@
+                    const VkAllocationCallbacks *pAllocator,
+                    struct vk_shader **shaders_out)
+ {
++   uint64_t start = mtl_compile_log_now();
++   VkResult result = kk_compile_shaders_now(device, shader_count, infos, state,
++                                            enabled_features, pAllocator,
++                                            shaders_out);
++   mtl_compile_log_line('K', start, result == VK_SUCCESS);
++   return result;
++}
++
++static VkResult
++kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
++                       struct vk_shader_compile_info *infos,
++                       const struct vk_graphics_pipeline_state *state,
++                       const struct vk_features *enabled_features,
++                       const VkAllocationCallbacks *pAllocator,
++                       struct vk_shader **shaders_out)
++{
+    VkResult result = VK_SUCCESS;
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+    struct kk_physical_device *pdev = kk_device_physical(dev);

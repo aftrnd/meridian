@@ -1,0 +1,136 @@
+ntdll: Give an x86 emulator JIT memory when it asks for it.
+
+macOS lets no ordinary memory be writable and executable at once. Wine's
+answer is to flip each page by a fault, with mprotect, between the two. For
+an emulator that is the worst case: it adds a little code at a time to pages
+that other threads are running from, so every new piece of code costs two
+faults, and each takes the page away from everyone. Measured with
+test/newcode.c: 15 us for a function that runs for the first time, most of it
+in the kernel, and eight threads together finished later than one alone
+(Dec 14 2026).
+
+macOS has JIT memory for this (MAP_JIT): writable and executable, with a
+switch for each thread that says which of the two it may do at the moment.
+Switching costs 24 ns a pair and disturbs no other thread.
+
+An emulator asks for it with a private attribute of NtAllocateVirtualMemoryEx
+(0x40000000) and switches its own thread around its writes
+(patches/fex/0004). Where write+exec is allowed, or macOS gives no JIT
+memory, the attribute changes nothing. A write without the switch is an
+access violation, not a flip: it would be a mistake in the emulator, and a
+thread that a fault left writing could not run translated code afterwards
+(the signal trampoline puts a writing thread back to writing).
+
+macOS never changes the protection of JIT memory. The one change an emulator
+makes, taking away the last page as a guard, is done by mapping over it.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -134,7 +134,11 @@
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
++#define VPROT_HOST_JIT         0x1000  /* view is macOS JIT memory, see map_host_jit() */
+ 
++/* private attribute for NtAllocateVirtualMemoryEx, see map_host_jit() */
++#define MEM_EXTENDED_PARAMETER_WINE_HOST_JIT 0x40000000
++
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+ {
+@@ -1287,6 +1291,16 @@
+ {
+     struct file_view *view = find_view( addr, size );
+     return view && (view->protect & VPROT_WRITEWATCH);
++}
++
++
++/***********************************************************************
++ *           is_host_jit_range
++ */
++static inline BOOL is_host_jit_range( const void *addr, size_t size )
++{
++    struct file_view *view = find_view( addr, size );
++    return view && (view->protect & VPROT_HOST_JIT);
+ }
+ 
+ 
+@@ -1774,6 +1788,34 @@
+         count = 0;
+     }
+     return mprotect_exec( addr, count * host_page_size, prot );
++}
++
++
++/***********************************************************************
++ *           map_host_jit
++ *
++ * Make a new view JIT memory of the host, for an emulator that asks for it
++ * with MEM_EXTENDED_PARAMETER_WINE_HOST_JIT. Where write+exec is disallowed,
++ * that memory is both at once, but for each thread only one at a time: the
++ * emulator switches its own thread around every write
++ * (pthread_jit_write_protect_np), and threads that run code from the same
++ * pages go on undisturbed. No page is flipped by a fault, see
++ * is_write_exec_fault().
++ */
++static BOOL map_host_jit( struct file_view *view, unsigned int vprot )
++{
++#ifdef MAP_JIT
++    if (!write_exec_disallowed) return FALSE;
++    if (get_unix_prot( vprot ) != (PROT_READ | PROT_WRITE | PROT_EXEC)) return FALSE;
++    if (mmap( view->base, view->size, PROT_READ | PROT_WRITE | PROT_EXEC,
++              MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_JIT, -1, 0 ) != MAP_FAILED)
++    {
++        view->protect |= VPROT_HOST_JIT;
++        return TRUE;
++    }
++    WARN( "no JIT memory for %p-%p: %s\n", view->base, (char *)view->base + view->size, strerror(errno) );
++#endif
++    return FALSE;
+ }
+ 
+ 
+@@ -1784,6 +1826,14 @@
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
++    if (view->protect & VPROT_HOST_JIT)
++    {
++        /* the host doesn't change the protection of JIT memory, pages can only be taken out of it */
++        if (get_unix_prot( vprot ) != PROT_NONE) return FALSE;
++        if (((UINT_PTR)base | size) & host_page_mask) return FALSE;
++        set_page_vprot( base, size, vprot );
++        return anon_mmap_fixed( base, size, PROT_NONE, 0 ) != MAP_FAILED;
++    }
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+         set_page_vprot_default( base, size, vprot | VPROT_WRITEWATCH );
+@@ -4593,7 +4643,7 @@
+                 mprotect_range( page, host_page_size, 0, 0 );
+             }
+         }
+-        else if (is_write_exec_fault( page, vprot ))
++        else if (is_write_exec_fault( page, vprot ) && !is_host_jit_range( page, 1 ))
+         {
+             mprotect_range( page, host_page_size, 0, VPROT_EXEC );
+             ret = STATUS_SUCCESS;
+@@ -4607,7 +4657,7 @@
+     }
+     else if (err == EXCEPTION_EXECUTE_FAULT)
+     {
+-        if (is_write_exec_fault( page, vprot ))
++        if (is_write_exec_fault( page, vprot ) && !is_host_jit_range( page, 1 ))
+         {
+             mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
+             ret = STATUS_SUCCESS;
+@@ -5084,7 +5134,9 @@
+             if (status == STATUS_SUCCESS)
+             {
+                 base = view->base;
+-                if (vprot & VPROT_EXEC || needs_force_exec( base )) mprotect_range( base, size, 0, 0 );
++                if ((attributes & MEM_EXTENDED_PARAMETER_WINE_HOST_JIT) && map_host_jit( view, vprot ))
++                    TRACE( "%p-%p is JIT memory\n", base, (char *)base + size );
++                else if (vprot & VPROT_EXEC || needs_force_exec( base )) mprotect_range( base, size, 0, 0 );
+             }
+         }
+     }

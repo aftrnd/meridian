@@ -1,0 +1,73 @@
+Come back from a 32-bit program's system call as the return that it is.
+
+FEX keeps a stack of where its calls come back to, so that a return goes
+straight there and the processor expects it. 32-bit Windows calls the
+instruction that enters the system, and what FEX does after the system call
+includes that call's return. But it looked the place up and jumped, and left
+the call's entry on the stack. So every return further up found the entry of
+another call, in FEX's stack and in the processor's own, until the function
+that started it all had returned.
+
+Now the entry is taken when it's the one, and the way back is a return. And a
+callback, which ends in a system call that never comes back, no longer leaves
+its entries there: the stack is as it was when the system call that brought the
+callback returns.
+
+A Vulkan call in a 32-bit program: 26 ns before, 19 after. Together with 0020
+and 0021, a 32-bit Direct3D 9 test that draws as a game does went from 70 to
+117 frames a second (M5 Ultra, 10,000 draws a frame, Dec 20 2026).
+
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -503,7 +503,7 @@ void Dispatcher::EmitDispatcher() {
+     (void)b(&LoopTop);
+   }
+ 
+-  auto EmitL1Lookup = [&](int rip_offset = 0) {
++  auto EmitL1Lookup = [&](int rip_offset = 0, bool MayBeReturn = false) {
+     // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+     // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+     ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+@@ -518,6 +518,19 @@ void Dispatcher::EmitDispatcher() {
+       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
+     }
+ 
++    if (MayBeReturn) {
++      // 32-bit programs call the instruction that enters the system, and what comes back here has done the return of that
++      // call. So take its entry from the call-ret stack, as ExitFunction does. Left there, every return further up would
++      // find the entry of another call, in this stack and in the host's own return predictor.
++      ARMEmitter::ForwardLabel NotReturning;
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
++      sub(TMP1, TMP1, TMP3);
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotReturning);
++      add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++      ret(TMP2);
++      (void)Bind(&NotReturning);
++    }
++
+     LoadL1EntryAddress(TMP1, TMP2, TMP3);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+ 
+@@ -560,7 +573,7 @@ void Dispatcher::EmitDispatcher() {
+     // We can safely claim we are no longer in a syscall
+     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+ 
+-    EmitL1Lookup();
++    EmitL1Lookup(0, true);
+   }
+ 
+   {
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -653,8 +653,11 @@ public:
+     const auto TLS = GetTLS();
+     // Stash the the context pointer on the stack, as Simulate can be called from this syscall handler which would overwrite it
+     CONTEXT* EntryContext = TLS.EntryContext();
++    // So does the place in the call-ret stack: a callback ends in a system call that never returns, so it leaves entries there.
++    const uint64_t CallRetSP = Frame->State.callret_sp;
+     // Call the syscall handler with unwind information pointing to Simulate as its caller
+     SEHFrameTrampoline1Args(reinterpret_cast<void*>(Frame), reinterpret_cast<void*>(&HandleSyscallImpl), EntryContext->Sp, EntryContext->Pc);
++    Frame->State.callret_sp = CallRetSP;
+     TLS.EntryContext() = EntryContext;
+   }
+ 

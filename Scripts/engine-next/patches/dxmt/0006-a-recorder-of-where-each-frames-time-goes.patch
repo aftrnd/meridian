@@ -1,0 +1,1466 @@
+dxmt: A frame recorder: where each frame's time goes, for any game.
+
+Nothing said which of a game's passes the GPU's time goes to, or whether the
+game's thread, DXMT's own or the GPU holds a frame up, so "this room runs at
+50" ended in a guess (Far Far West, Dec 18 2026). Now, with
+DXMT_FRAME_LOG=<a folder>, DXMT writes one line for each command buffer,
+each present and each frame's CPU work to <folder>/<game>-<time>.tsv: when a
+buffer was made, committed, scheduled and run, what is in it, how long the
+game's thread worked and waited, how long DXMT's own thread took to turn
+Direct3D into Metal, and when each picture reached the screen.
+
+It also writes a line when the game makes a shader that was not there before,
+when it first draws with a new pipeline, when that is compiled, and when the
+thread that encodes had to wait for it: until then the picture stands still.
+frames.py lists the frames that stood longest with what each was busy with, and
+tells how much of the waiting would be left if a shader were compiled as soon as
+the game makes it.
+
+Six frames in a row out of every 60 (DXMT_FRAME_LOG_PASSES=<n>; 0 for none)
+also get a start and an end time for every pass, from the GPU's own counters.
+Six in a row, because the GPU runs the next frames' vertex work beside this
+frame's pixels, up to 36 ms early: one frame's times say nothing without its
+neighbours'. And in every other group of six an MTLFence keeps the passes
+apart, so that a pass's time is its own cost and not its neighbour's; the
+groups between them show the frame as it really runs. A pass is named by its
+shader, whose name DXMT makes from its bytecode: the same in every run, and in
+Apple's own GPU tools.
+
+The GPU's side lives in winemetal's Unix library, where every command buffer
+of Direct3D 10, 11 and 12 is made. Direct3D 10 and 11 start it. Two new calls
+go at the end of both call tables, so nothing before them moves.
+
+Checked against work known in advance, at 2560x1440 with a 5120x2880 output
+(an M5 Ultra, Dec 19 2026): twice the pixel work in one pass took that pass
+from 7.87 to 16.19 ms and left the others within 0.05 ms; twice the work in
+a compute pass took it from 4.54 to 9.09. The passes one at a time add up to
+within 2% of the frame. Apple's own replay of one such frame (gpudebug)
+agrees: 7.83, 4.54 and 0.10 ms for passes this puts at 7.86, 4.54 and 0.10.
+Four frames that each drew with eight new shaders are the four it lists, on
+screen for 29 to 85 ms, all but 0.7 ms at most of it waiting for them.
+Cost, four rounds in turns: 78.6 frames a second with it off, 78.5 with it on
+and 78.3 with every frame's passes timed; and with 20,000 draws a frame, the
+game's thread needs 3.4 ms in all three. Off, it is one test of a constant at
+each place.
+
+Limits measured on the same Mac: the GPU takes times only where a pass begins
+and ends, 4,096 of them in a buffer and 32 such buffers in a process, shared
+with a game's own timestamp queries. This uses 8 buffers.
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -34,6 +34,7 @@
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_format.hpp"
++#include "dxmt_frame_log.hpp"
+ #include "dxmt_ring_bump_allocator.hpp"
+ #include "dxmt_staging.hpp"
+ #include "d3d11_resource.hpp"
+@@ -4675,6 +4676,19 @@
+       Desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+     }
+     Desc.SampleCount = state_.OutputMerger.SampleCount;
++  }
++
++  /**
++  On the encoding thread. A pipeline the game has never drawn with stops it, and the picture, until it is compiled.
++  */
++  template <typename Pipeline, typename Compiled>
++  static void
++  WaitForPipeline(ArgumentEncodingContext &enc, Pipeline *pso, Compiled *compiled) {
++    if (likely(!frame_log_on || pso->GetIsDone()))
++      return pso->GetPipeline(compiled);
++    auto start = clock::now();
++    pso->GetPipeline(compiled);
++    FrameLogLine("W\t{}\t{}\t{:.1f}", enc.currentFrameId(), (void *)pso, Microseconds(clock::now() - start));
+   }
+ 
+   template <bool IndexedDraw>
+@@ -4728,7 +4742,7 @@
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_tessellation = 1;
+       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
+-      pso->GetPipeline(&GraphicsPipeline); // may block
++      WaitForPipeline(enc, pso, &GraphicsPipeline);
+       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
+       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
+       if (!GraphicsPipeline.PipelineState)
+@@ -4776,7 +4790,7 @@
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_geometry = 1;
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+-      pso->GetPipeline(&GraphicsPipeline); // may block
++      WaitForPipeline(enc, pso, &GraphicsPipeline);
+       if (!GraphicsPipeline.PipelineState)
+         return;
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+@@ -4832,7 +4846,7 @@
+     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+-      pso->GetPipeline(&GraphicsPipeline); // may block
++      WaitForPipeline(enc, pso, &GraphicsPipeline);
+       if (!GraphicsPipeline.PipelineState)
+         return;
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+@@ -4992,7 +5006,7 @@
+                               CS->reflection().ThreadgroupSize[2]}](
+                ArgumentEncodingContext &enc) {
+       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
+-      pso->GetPipeline(&ComputePipeline); // may block
++      WaitForPipeline(enc, pso, &ComputePipeline);
+       if (!ComputePipeline.PipelineState)
+         return;
+       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -3,6 +3,7 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "d3d11_pipeline.hpp"
++#include "dxmt_frame_log.hpp"
+ #include "dxmt_shader_cache.hpp"
+ #include "dxmt_tasks.hpp"
+ #include "log/log.hpp"
+@@ -59,11 +60,38 @@
+ 
+ template <> struct task_trait<ThreadpoolWork *> {
+   ThreadpoolWork *run_task(ThreadpoolWork *task) {
+-    return task->RunThreadpoolWork();
++    if (likely(!frame_log_on))
++      return task->RunThreadpoolWork();
++    auto start = clock::now();
++    auto next = task->RunThreadpoolWork();
++    if (next == task) // or it waits for another one, and comes back
++      FrameLogLine("T\t{}\t{:.1f}", (void *)task, Microseconds(clock::now() - start));
++    return next;
+   }
+   bool get_done(ThreadpoolWork *task) { return task->GetIsDone(); }
+   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
+ };
++
++// A shader's name in the frame log, the one its passes have there too.
++static std::string ShaderName(const char *kind, ManagedShader shader) {
++  return kind + shader->sha1().string().substr(0, 8);
++}
++
++static void LogNewPipeline(ThreadpoolWork *pipeline, const MTL_GRAPHICS_PIPELINE_DESC &desc) {
++  if (likely(!frame_log_on))
++    return;
++  std::string shaders = ShaderName("vs_", desc.VertexShader), formats;
++  for (auto [kind, shader] : {std::pair("hs_", desc.HullShader), std::pair("ds_", desc.DomainShader),
++                              std::pair("gs_", desc.GeometryShader), std::pair("ps_", desc.PixelShader)})
++    if (shader)
++      shaders += " " + ShaderName(kind, shader);
++  for (unsigned i = 0; i < desc.NumColorAttachments; i++)
++    formats += (i ? " " : "") + std::to_string((uint32_t)desc.ColorAttachmentFormats[i]);
++  FrameLogLine("A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}", (void *)pipeline, shaders,
++               desc.InputLayout ? desc.InputLayout->sha1().string().substr(0, 8) : "-",
++               formats.empty() ? "-" : formats, (uint32_t)desc.DepthStencilFormat, desc.SampleCount,
++               (void *)desc.BlendState, desc.SampleMask);
++}
+ 
+ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+@@ -247,6 +275,7 @@
+       shader->bytecode_length = BytecodeLength;
+       memcpy(shader->bytecode, pBytecode, BytecodeLength);
+ #endif
++      FrameLogLine("S\t{}", sha1.string().substr(0, 8));
+       return shaders_.emplace(sha1, std::move(shader)).first->second.get();
+     }
+   }
+@@ -340,6 +369,7 @@
+       }
+       input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
+                                         std::move(buffer), input_slot_mask));
++      FrameLogLine("L\t{}", input_layouts.at(buffer)->sha1().string().substr(0, 8));
+     }
+     *ppInputLayout =
+         ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+@@ -389,6 +419,7 @@
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated graphics pipeline");
+     } else {
++      LogNewPipeline(iter->second.get(), *pDesc);
+       scheduler_.submit(iter->second.get());
+     }
+     *ppPipeline = iter->second.get();
+@@ -407,6 +438,7 @@
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated geometry pipeline");
+     } else {
++      LogNewPipeline(iter->second.get(), *pDesc);
+       scheduler_.submit(iter->second.get());
+     }
+     *ppPipeline = iter->second.get();
+@@ -425,6 +457,7 @@
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+     } else {
++      LogNewPipeline(iter->second.get(), *pDesc);
+       scheduler_.submit(iter->second.get());
+     }
+     *ppPipeline = iter->second.get();
+@@ -442,6 +475,7 @@
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated compute pipeline");
+     } else {
++      FrameLogLine("A\t{}\t{}", (void *)iter->second.get(), ShaderName("cs_", pDesc->ComputeShader));
+       scheduler_.submit(iter->second.get());
+     }
+     *ppPipeline = iter->second.get();
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -25,6 +25,7 @@
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
+ #include <atomic>
++#include <mutex>
+ 
+ #define ASYNC_ENCODING 1
+ 
+@@ -70,6 +71,9 @@
+   queued_frames_limit_ = std::clamp(Config::getInstance().getOption<int>("dxgi.maxQueuedFrames", 2), 1, 16);
+   max_latency_ = std::min(requested_latency_, queued_frames_limit_);
+ 
++  static std::once_flag frame_log; // one for the process
++  std::call_once(frame_log, StartFrameLog);
++
+   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
+ 
+   if (!env.empty()) {
+@@ -167,11 +171,38 @@
+   }
+   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+   cmdbuf.commit();
++  if (unlikely(frame_log_on) && chunk.signal_frame_latency_fence_ != ~0ull)
++    LogEncodedFrame(chunk.frame_);
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+   ready_for_commit.notify_one();
+ }
+ 
++// On the game's thread, at the end of Present: the frame it presented, and the
++// wait for an earlier one that has just ended.
++void
++CommandQueue::LogPresent() {
++  auto &frame = statistics.at(frame_count - 1);
++  FrameLogLine(
++      "G\t{}\t{:.1f}\t{}\t{:.1f}\t{}\t{:.1f}\t{}", frame_count - 1,
++      Microseconds(statistics.at(frame_count).present_latency_interval), frame.command_buffer_count,
++      Microseconds(frame.commit_interval), frame.sync_count, Microseconds(frame.sync_interval), frame.event_stall
++  );
++}
++
++// On the encoding thread, after a frame's last command buffer is committed.
++void
++CommandQueue::LogEncodedFrame(uint64_t number) {
++  auto &frame = statistics.at(number);
++  FrameLogLine(
++      "E\t{}\t{:.1f}\t{:.1f}\t{:.1f}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", number,
++      Microseconds(frame.encode_prepare_interval), Microseconds(frame.encode_flush_interval),
++      Microseconds(frame.drawable_blocking_interval), frame.render_pass_count, frame.render_pass_optimized,
++      frame.clear_pass_count, frame.clear_pass_optimized, frame.resolve_pass_optimized, frame.compute_pass_count,
++      frame.blit_pass_count
++  );
++}
++
+ uint32_t
+ CommandQueue::EncodingThread() {
+ #if ASYNC_ENCODING
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -26,6 +26,7 @@
+ #include "dxmt_command_list.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_counter.hpp"
++#include "dxmt_frame_log.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_resource_initializer.hpp"
+ #include "dxmt_ring_bump_allocator.hpp"
+@@ -159,6 +160,9 @@
+   uint32_t EncodingThread();
+ 
+   uint32_t WaitForFinishThread();
++
++  void LogPresent();
++  void LogEncodedFrame(uint64_t frame);
+ 
+   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
+   std::atomic_uint64_t ready_for_commit = 1;
+@@ -275,6 +279,8 @@
+       statistics.at(frame_count).present_latency_interval += (t1 - t0);
+     }
+     statistics.at(frame_count).latency = max_latency_;
++    if (unlikely(frame_log_on))
++      LogPresent();
+   }
+ 
+   uint32_t GetMaxLatency() { return requested_latency_; }
+--- /dev/null
++++ b/src/dxmt/dxmt_frame_log.cpp
+@@ -0,0 +1,42 @@
++#include "dxmt_frame_log.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
++#include <cstdlib>
++#include <ctime>
++
++namespace dxmt {
++
++bool frame_log_on = false;
++
++void
++StartFrameLog() {
++  auto folder = env::getEnvVar("DXMT_FRAME_LOG");
++  if (folder.empty())
++    return;
++  if (folder.front() != '/')
++    folder = env::getUnixPath(folder);
++  uint32_t timed_every = 60;
++  if (auto passes = env::getEnvVar("DXMT_FRAME_LOG_PASSES"); !passes.empty())
++    timed_every = std::strtoul(passes.c_str(), nullptr, 10);
++  char when[32];
++  std::time_t now = std::time(nullptr);
++  std::strftime(when, sizeof(when), "%Y-%m-%d-%H%M%S", std::localtime(&now));
++  auto path = folder + "/" + env::getExeBaseName() + "-" + when + ".tsv";
++  if (!WMTFrameLogStart(path.c_str(), timed_every)) {
++    ERR("No frame log: ", path, " cannot be written");
++    return;
++  }
++  WARN("Frame log: ", path);
++  for (auto columns :
++       {"#G\tframe\twaited for the GPU\tcommand buffers\twaited to commit\tsyncs\twaited in syncs\tevent stalls",
++        "#E\tframe\tpreparing\tencoding\tof it in Present\trender passes\tmerged away\tclears\tmerged away"
++        "\tresolves merged away\tcompute passes\tblit passes",
++        "#S\ta new shader", "#L\ta new input layout",
++        "#A\ta pipeline asked for the first time\tshaders\tinput layout\tcolour formats\tdepth format\tsamples"
++        "\tblend state\tsample mask",
++        "#T\ta shader translated or a pipeline compiled\ttook", "#W\tframe\tpipeline\twaited for it while encoding"})
++    WMTFrameLogLine(columns);
++  frame_log_on = true;
++}
++
++} // namespace dxmt
+--- /dev/null
++++ b/src/dxmt/dxmt_frame_log.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include "util_likely.hpp"
++#include "winemetal.h"
++#include <chrono>
++#include <format>
++
++namespace dxmt {
++
++// The process writes a frame log: where each frame's time goes (winemetal/unix/frame_log.c says what is in it).
++extern bool frame_log_on;
++
++// DXMT_FRAME_LOG=<folder>: a file there for each run. DXMT_FRAME_LOG_PASSES=<n>: in six frames of every n, 60 unless
++// set, the GPU's time for each pass too; 0 for none.
++void StartFrameLog();
++
++template <typename... Args>
++void
++FrameLogLine(std::format_string<Args...> format, Args &&...args) {
++  if (unlikely(frame_log_on))
++    WMTFrameLogLine(std::format(format, std::forward<Args>(args)...).c_str());
++}
++
++template <typename Duration>
++double
++Microseconds(Duration duration) {
++  return std::chrono::duration<double, std::micro>(duration).count();
++}
++
++} // namespace dxmt
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -22,6 +22,7 @@
+   'dxmt_deptrack.cpp',
+   'dxmt_counter.cpp',
+   'dxmt_fence.cpp',
++  'dxmt_frame_log.cpp',
+   'dxmt_keyed_mutex.cpp',
+ ]
+ 
+--- /dev/null
++++ b/src/winemetal/unix/frame_log.c
+@@ -0,0 +1,734 @@
++/*
++ * Where each frame's time goes, written to a file as a game runs.
++ *
++ * Tab separated text, one line for each thing that happened. The lines at the
++ * top of the file name the columns. Times are microseconds since the log's
++ * start, on one clock: the GPU's timestamps, the command buffers' times and the
++ * display's all use the CPU's.
++ *
++ *   C  a command buffer: when it was made, committed, scheduled and run by the
++ *      GPU, and what is in it
++ *   P  a pass of a timed frame: when its vertex and fragment work (or its only
++ *      stage) began and ended, and what it draws into or dispatches
++ *   D  a frame on its way to the screen: the wait for a drawable, and when
++ *      macOS showed it
++ *   G  Present on the game's thread, E the end of a frame on the thread that
++ *      encodes: these and the next are the Direct3D side's (WMTFrameLogLine)
++ *   S  the game made a shader, L an input layout, that was not there before
++ *   A  a pipeline the game draws with for the first time, and what it is made of
++ *   T  a thread of the pool is done with a shader or a pipeline
++ *   W  the thread that encodes had to wait for a pipeline: the picture stands
++ *      still for as long
++ *
++ * GPU times come from Metal's counter sample buffers, which Apple's GPUs write
++ * at the start and end of a stage. The GPU does the vertex work of the next
++ * frames beside the pixels of this one, so a frame is only understood with its
++ * neighbours: passes are timed in six frames in a row, out of every n.
++ *
++ * Passes that run side by side also hide what each one costs. In every other
++ * group of six, a fence makes each pass wait for the one before it. Those
++ * frames take longer, by what running side by side saves in the others.
++ *
++ * Command buffers are written out from a queue of their own, after they
++ * completed, so the threads that encode and wait do no file work.
++ */
++
++#define WINEMETAL_API
++#include "frame_log.h"
++#include <os/lock.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "../winemetal_thunks.h"
++
++/* Metal's limits (macOS 27, M5 Ultra): 4096 timestamps in one sample buffer,
++ * 32 sample buffers in a process, which a game's own timestamp queries share. */
++#define SAMPLES_PER_PASS 4
++#define TIMED_PASSES     1024
++#define TIMED_FRAMES     6
++#define SAMPLE_BUFFERS   8
++
++enum {
++  DRAWS,     // draws and dispatches, the indirect ones too
++  INDIRECT,  // those whose size the GPU reads
++  VERTICES,  // of the direct draws, all their instances'
++  PIPELINES, // set, not how many different ones
++  BARRIERS,
++  COPIES,
++  COUNTS,
++};
++
++struct samples {
++  id<MTLCounterSampleBuffer> buffer;
++  uint32_t passes;
++  uint32_t users; // the frame being encoded, and every command buffer of it not written out yet
++};
++
++struct pass {
++  char kind;
++  int32_t sample; // -1 when it has no times
++  uint32_t dispatches, width, height;
++  uint64_t counts[COUNTS];
++  const char *shader; // of its draws, while they all have the same one
++  char label[24];
++  char text[640];
++};
++
++struct buffer {
++  struct buffer *next;
++  id<MTLCommandBuffer> cmdbuf;
++  id encoder;
++  struct samples *samples;
++  struct pass *passes;
++  uint64_t serial, frame;
++  uint64_t counts[COUNTS];
++  const char *shader; // of the pipeline the open encoder has set
++  uint32_t queue, capacity, kinds[4];
++  char kind; // of the open encoder
++  bool timed, apart, presents;
++  CFTimeInterval made, committed;
++};
++
++bool frame_log_on;
++
++static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++static struct buffer *open_buffers; // made and not committed yet, one to three of them
++static struct samples all_samples[SAMPLE_BUFFERS], *frame_samples;
++static uint64_t frame, serial;
++static uint32_t timed_every;
++static id queues[16], present_queue;
++static id<MTLFence> fence;
++static CFTimeInterval drawable_got, drawable_waited;
++static CFMutableDictionaryRef names; // a pipeline's, never freed: passes point to them
++
++static FILE *file;
++static dispatch_queue_t writer;
++static CFTimeInterval start, flushed;
++
++static const char letters[] = "RCBX"; // render, compute, blit, other: the indices of kinds[]
++
++static double
++since_start(double seconds) {
++  return seconds > 0 ? (seconds - start) * 1e6 : 0;
++}
++
++static void
++written(void) {
++  // A game can end without closing anything, so little is ever left in memory.
++  CFTimeInterval now = CACurrentMediaTime();
++  if (now - flushed > 0.5) {
++    fflush(file);
++    flushed = now;
++  }
++}
++
++static struct buffer *
++find(id<MTLCommandBuffer> cmdbuf) {
++  struct buffer *b = open_buffers;
++  while (b && b->cmdbuf != cmdbuf)
++    b = b->next;
++  return b;
++}
++
++static struct pass *
++find_pass(id encoder, struct buffer **buffer) {
++  struct buffer *b = open_buffers;
++  while (b && b->encoder != encoder)
++    b = b->next;
++  *buffer = b;
++  if (!b || !b->passes)
++    return NULL;
++  uint32_t count = b->kinds[0] + b->kinds[1] + b->kinds[2] + b->kinds[3];
++  return count ? &b->passes[count - 1] : NULL;
++}
++
++/* The place this frame's passes are timed in, or NULL when all are still in use. */
++static struct samples *
++use_samples(id<MTLDevice> device) {
++  if (frame_samples) {
++    frame_samples->users++;
++    return frame_samples;
++  }
++  for (unsigned i = 0; i < SAMPLE_BUFFERS; i++) {
++    struct samples *s = &all_samples[i];
++    if (s->users)
++      continue;
++    if (!s->buffer) {
++      MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
++      for (id<MTLCounterSet> set in [device counterSets]) {
++        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp])
++          desc.counterSet = set;
++      }
++      desc.sampleCount = TIMED_PASSES * SAMPLES_PER_PASS;
++      desc.storageMode = MTLStorageModeShared;
++      s->buffer = [device newCounterSampleBufferWithDescriptor:desc error:nil];
++      [desc release];
++      if (!s->buffer)
++        return NULL;
++    }
++    s->passes = 0;
++    s->users = 2;
++    return frame_samples = s;
++  }
++  return NULL;
++}
++
++static uint32_t
++queue_number(id queue) {
++  for (uint32_t i = 0; i < sizeof(queues) / sizeof(*queues); i++) {
++    if (!queues[i])
++      queues[i] = queue;
++    if (queues[i] == queue)
++      return i;
++  }
++  return sizeof(queues) / sizeof(*queues);
++}
++
++void
++frame_log_command_buffer(id<MTLCommandBuffer> cmdbuf) {
++  struct buffer *b = calloc(1, sizeof(*b));
++  b->cmdbuf = cmdbuf;
++  b->made = CACurrentMediaTime();
++  os_unfair_lock_lock(&lock);
++  b->serial = serial++;
++  b->frame = frame;
++  b->queue = queue_number([cmdbuf commandQueue]);
++  uint64_t period = timed_every > TIMED_FRAMES ? timed_every : TIMED_FRAMES;
++  if (timed_every && frame >= period && frame % period < TIMED_FRAMES) // the first frames are not like the rest
++    b->timed = (b->samples = use_samples([cmdbuf device])) != NULL;
++  if (b->timed && frame / period % 2 && [cmdbuf commandQueue] == present_queue) {
++    b->apart = true;
++    if (!fence)
++      fence = [[cmdbuf device] newFence];
++  }
++  b->next = open_buffers;
++  open_buffers = b;
++  os_unfair_lock_unlock(&lock);
++}
++
++/* A pass begins: what it is goes in the command buffer's counts, and on a timed
++ * frame it gets a line of its own. The lock is held. */
++static struct pass *
++add_pass(id<MTLCommandBuffer> cmdbuf, unsigned kind, id<MTLCounterSampleBuffer> *samples) {
++  struct buffer *b = find(cmdbuf);
++  if (samples)
++    *samples = nil;
++  if (!b)
++    return NULL;
++  uint32_t count = b->kinds[0] + b->kinds[1] + b->kinds[2] + b->kinds[3];
++  b->kinds[kind]++;
++  b->kind = letters[kind];
++  b->encoder = nil;
++  b->shader = NULL;
++  if (!b->timed)
++    return NULL;
++  if (count == b->capacity) {
++    b->capacity = b->capacity ? b->capacity * 2 : 64;
++    b->passes = reallocf(b->passes, b->capacity * sizeof(*b->passes));
++  }
++  struct pass *p = &b->passes[count];
++  memset(p, 0, sizeof(*p));
++  p->kind = letters[kind];
++  p->sample = -1;
++  if (samples && b->samples->passes < TIMED_PASSES) {
++    p->sample = b->samples->passes++ * SAMPLES_PER_PASS;
++    *samples = b->samples->buffer;
++  }
++  return p;
++}
++
++static void
++describe(struct pass *p, const char *format, ...) __attribute__((format(printf, 2, 3)));
++
++static void
++describe(struct pass *p, const char *format, ...) {
++  va_list args;
++  size_t used = strlen(p->text);
++  va_start(args, format);
++  vsnprintf(p->text + used, sizeof(p->text) - used, format, args);
++  va_end(args);
++}
++
++static char
++load_letter(MTLLoadAction action) {
++  return action == MTLLoadActionLoad ? 'L' : action == MTLLoadActionClear ? 'C' : 'D';
++}
++
++static char
++store_letter(MTLStoreAction action) {
++  return action == MTLStoreActionDontCare                   ? 'D'
++         : action == MTLStoreActionMultisampleResolve        ? 'R'
++         : action == MTLStoreActionStoreAndMultisampleResolve ? 'M'
++                                                              : 'S';
++}
++
++static void
++describe_attachment(struct pass *p, const char *name, MTLRenderPassAttachmentDescriptor *a) {
++  id<MTLTexture> t = a.texture;
++  if (!t)
++    return;
++  NSUInteger width = [t width] >> a.level, height = [t height] >> a.level;
++  describe(p, "%s%s=%lu:%lux%lu", p->text[0] ? " " : "", name, (unsigned long)[t pixelFormat],
++           (unsigned long)(width ? width : 1), (unsigned long)(height ? height : 1));
++  if ([t arrayLength] > 1)
++    describe(p, "[%lu]", (unsigned long)[t arrayLength]);
++  if ([t sampleCount] > 1)
++    describe(p, "x%lu", (unsigned long)[t sampleCount]);
++  if ([t storageMode] == MTLStorageModeMemoryless)
++    describe(p, "m");
++  describe(p, ":%c%c", load_letter(a.loadAction), store_letter(a.storeAction));
++}
++
++void
++frame_log_render(id<MTLCommandBuffer> cmdbuf, MTLRenderPassDescriptor *descriptor) {
++  id<MTLCounterSampleBuffer> samples;
++  os_unfair_lock_lock(&lock);
++  struct pass *p = add_pass(cmdbuf, 0, &samples);
++  if (p) {
++    for (unsigned i = 0; i < 8; i++) {
++      char name[3] = {'c', '0' + i, 0};
++      describe_attachment(p, name, descriptor.colorAttachments[i]);
++    }
++    describe_attachment(p, "z", descriptor.depthAttachment);
++    if (!descriptor.depthAttachment.texture)
++      describe_attachment(p, "s", descriptor.stencilAttachment);
++    if (!p->text[0])
++      describe(p, "none:%lux%lu", (unsigned long)descriptor.renderTargetWidth,
++               (unsigned long)descriptor.renderTargetHeight);
++    if (samples) {
++      MTLRenderPassSampleBufferAttachmentDescriptor *a = descriptor.sampleBufferAttachments[0];
++      a.sampleBuffer = samples;
++      a.startOfVertexSampleIndex = p->sample;
++      a.endOfVertexSampleIndex = p->sample + 1;
++      a.startOfFragmentSampleIndex = p->sample + 2;
++      a.endOfFragmentSampleIndex = p->sample + 3;
++    }
++  }
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_compute(id<MTLCommandBuffer> cmdbuf, MTLComputePassDescriptor *descriptor) {
++  id<MTLCounterSampleBuffer> samples;
++  os_unfair_lock_lock(&lock);
++  struct pass *p = add_pass(cmdbuf, 1, &samples);
++  if (p && samples) {
++    descriptor.sampleBufferAttachments[0].sampleBuffer = samples;
++    descriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = p->sample;
++    descriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = p->sample + 1;
++  }
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_blit(id<MTLCommandBuffer> cmdbuf, MTLBlitPassDescriptor *descriptor) {
++  id<MTLCounterSampleBuffer> samples;
++  os_unfair_lock_lock(&lock);
++  struct pass *p = add_pass(cmdbuf, 2, &samples);
++  if (p && samples) {
++    descriptor.sampleBufferAttachments[0].sampleBuffer = samples;
++    descriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = p->sample;
++    descriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = p->sample + 1;
++  }
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_other(id<MTLCommandBuffer> cmdbuf, const char *label) {
++  os_unfair_lock_lock(&lock);
++  struct pass *p = add_pass(cmdbuf, 3, NULL);
++  if (p)
++    strlcpy(p->label, label, sizeof(p->label));
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_encoder(id<MTLCommandBuffer> cmdbuf, id encoder) {
++  os_unfair_lock_lock(&lock);
++  struct buffer *b = find(cmdbuf);
++  if (b)
++    b->encoder = encoder;
++  bool apart = b && b->apart;
++  char kind = b ? b->kind : 0;
++  os_unfair_lock_unlock(&lock);
++  if (apart && kind == 'R')
++    [(id<MTLRenderCommandEncoder>)encoder
++        waitForFence:fence
++        beforeStages:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment];
++  else if (apart)
++    [(id<MTLBlitCommandEncoder>)encoder waitForFence:fence]; // the same in a compute encoder
++}
++
++void
++frame_log_label(id encoder, NSString *label) {
++  struct buffer *b;
++  os_unfair_lock_lock(&lock);
++  struct pass *p = find_pass(encoder, &b);
++  if (p)
++    [label getCString:p->label maxLength:sizeof(p->label) encoding:NSUTF8StringEncoding];
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_end(id encoder) {
++  struct buffer *b;
++  os_unfair_lock_lock(&lock);
++  find_pass(encoder, &b);
++  if (b)
++    b->encoder = nil;
++  bool apart = b && b->apart;
++  char kind = b ? b->kind : 0;
++  os_unfair_lock_unlock(&lock);
++  if (apart && kind == 'R')
++    [(id<MTLRenderCommandEncoder>)encoder updateFence:fence afterStages:MTLRenderStageFragment];
++  else if (apart)
++    [(id<MTLBlitCommandEncoder>)encoder updateFence:fence];
++}
++
++void
++frame_log_pipeline(obj_handle_t pipeline, id<MTLFunction> shader) {
++  const char *full = [[shader name] UTF8String];
++  if (!pipeline || !full)
++    return;
++  // "ps_", the first eight digits of the bytecode's checksum, and a variant's, left out here.
++  size_t length = strlen(full) > 12 && full[2] == '_' && full[11] == '_' ? 11 : strnlen(full, 31);
++  os_unfair_lock_lock(&lock);
++  if (!names)
++    names = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
++  CFDictionarySetValue(names, (const void *)(uintptr_t)pipeline, strndup(full, length));
++  os_unfair_lock_unlock(&lock);
++}
++
++static const char *
++pipeline_name(obj_handle_t pipeline) {
++  const char *name = names ? CFDictionaryGetValue(names, (const void *)(uintptr_t)pipeline) : NULL;
++  return name ? name : "";
++}
++
++/* A pass with one shader is known by it; one with several is told by its size. */
++static void
++add_shader(struct buffer *b, struct pass *p) {
++  if (p && b->shader)
++    p->shader = !p->shader || !strcmp(p->shader, b->shader) ? b->shader : "";
++}
++
++static void
++add_counts(struct buffer *b, struct pass *p, const uint64_t counts[COUNTS]) {
++  for (unsigned i = 0; b && i < COUNTS; i++) {
++    b->counts[i] += counts[i];
++    if (p)
++      p->counts[i] += counts[i];
++  }
++}
++
++/* The largest viewport says how much of its textures a pass draws into. */
++static void
++add_viewport(struct pass *p, double width, double height) {
++  if (p && width * height > (double)p->width * p->height) {
++    p->width = width;
++    p->height = height;
++  }
++}
++
++void
++frame_log_render_commands(id encoder, const struct wmtcmd_base *next) {
++  struct buffer *b;
++  uint64_t counts[COUNTS] = {0};
++  os_unfair_lock_lock(&lock);
++  struct pass *p = find_pass(encoder, &b);
++  for (; next; next = next->next.ptr) {
++    uint64_t draws = counts[DRAWS];
++    switch ((enum WMTRenderCommandType)next->type) {
++    case WMTRenderCommandDraw: {
++      const struct wmtcmd_render_draw *body = (const void *)next;
++      counts[DRAWS]++;
++      counts[VERTICES] += body->vertex_count * body->instance_count;
++      break;
++    }
++    case WMTRenderCommandDrawIndexed: {
++      const struct wmtcmd_render_draw_indexed *body = (const void *)next;
++      counts[DRAWS]++;
++      counts[VERTICES] += body->index_count * body->instance_count;
++      break;
++    }
++    case WMTRenderCommandDrawMeshThreadgroups:
++    case WMTRenderCommandDXMTGeometryDraw:
++    case WMTRenderCommandDXMTGeometryDrawIndexed:
++    case WMTRenderCommandDXMTTessellationMeshDraw:
++    case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
++      counts[DRAWS]++;
++      break;
++    case WMTRenderCommandDrawIndirect:
++    case WMTRenderCommandDrawIndexedIndirect:
++    case WMTRenderCommandDrawMeshThreadgroupsIndirect:
++    case WMTRenderCommandDXMTGeometryDrawIndirect:
++    case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
++    case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
++    case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
++    case WMTRenderCommandExecuteCommandsInBuffer:
++      counts[DRAWS]++;
++      counts[INDIRECT]++;
++      break;
++    case WMTRenderCommandSetPSO:
++      counts[PIPELINES]++;
++      if (p)
++        b->shader = pipeline_name(((const struct wmtcmd_render_setpso *)next)->pso);
++      break;
++    case WMTRenderCommandMemoryBarrier:
++      counts[BARRIERS]++;
++      break;
++    case WMTRenderCommandSetViewports: {
++      const struct wmtcmd_render_setviewports *body = (const void *)next;
++      const struct WMTViewport *viewports = body->viewports.ptr;
++      for (unsigned i = 0; i < body->viewport_count; i++)
++        add_viewport(p, viewports[i].width, viewports[i].height);
++      break;
++    }
++    case WMTRenderCommandSetViewport: {
++      const struct wmtcmd_render_setviewport *body = (const void *)next;
++      add_viewport(p, body->viewport.width, body->viewport.height);
++      break;
++    }
++    default:
++      break;
++    }
++    if (counts[DRAWS] > draws)
++      add_shader(b, p);
++  }
++  add_counts(b, p, counts);
++  os_unfair_lock_unlock(&lock);
++}
++
++/* A compute pass is told by the sizes it dispatches and their shaders, so the
++ * first ones are written out: threadgroups by threads in each, or threads. */
++static void
++describe_dispatch(struct buffer *b, struct pass *p, const struct WMTSize *size, const struct WMTSize *group) {
++  if (!p)
++    return;
++  add_shader(b, p);
++  if (p->dispatches++ >= 32)
++    return;
++  describe(p, "%s", p->text[0] ? " " : "");
++  if (size)
++    describe(p, "%llux%llu", size->width, size->height);
++  else
++    describe(p, "i");
++  if (size && size->depth > 1)
++    describe(p, "x%llu", size->depth);
++  if (group)
++    describe(p, "*%llux%llux%llu", group->width, group->height, group->depth);
++  if (b->shader && b->shader[0])
++    describe(p, "@%s", b->shader);
++}
++
++void
++frame_log_compute_commands(id encoder, const struct wmtcmd_base *next) {
++  struct buffer *b;
++  struct WMTSize group = {0, 0, 0};
++  uint64_t counts[COUNTS] = {0};
++  os_unfair_lock_lock(&lock);
++  struct pass *p = find_pass(encoder, &b);
++  for (; next; next = next->next.ptr) {
++    switch ((enum WMTComputeCommandType)next->type) {
++    case WMTComputeCommandDispatch:
++      counts[DRAWS]++;
++      describe_dispatch(b, p, &((const struct wmtcmd_compute_dispatch *)next)->size, &group);
++      break;
++    case WMTComputeCommandDispatchThreads:
++      counts[DRAWS]++;
++      describe_dispatch(b, p, &((const struct wmtcmd_compute_dispatch *)next)->size, NULL);
++      break;
++    case WMTComputeCommandDispatchIndirect:
++    case WMTComputeCommandExecuteCommandsInBuffer:
++      counts[DRAWS]++;
++      counts[INDIRECT]++;
++      describe_dispatch(b, p, NULL, &group);
++      break;
++    case WMTComputeCommandSetPSO:
++      counts[PIPELINES]++;
++      if (p)
++        b->shader = pipeline_name(((const struct wmtcmd_compute_setpso *)next)->pso);
++      group = ((const struct wmtcmd_compute_setpso *)next)->threadgroup_size;
++      break;
++    case WMTComputeCommandMemoryBarrier:
++      counts[BARRIERS]++;
++      break;
++    default:
++      break;
++    }
++  }
++  add_counts(b, p, counts);
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_blit_commands(id encoder, const struct wmtcmd_base *next) {
++  struct buffer *b;
++  uint64_t counts[COUNTS] = {0};
++  os_unfair_lock_lock(&lock);
++  struct pass *p = find_pass(encoder, &b);
++  for (; next; next = next->next.ptr) {
++    switch ((enum WMTBlitCommandType)next->type) {
++    case WMTBlitCommandNop:
++    case WMTBlitCommandUpdateFence:
++    case WMTBlitCommandWaitForFence:
++      break;
++    default:
++      counts[COPIES]++;
++      break;
++    }
++  }
++  add_counts(b, p, counts);
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_drawable(CFTimeInterval waited) {
++  os_unfair_lock_lock(&lock);
++  drawable_got = CACurrentMediaTime();
++  drawable_waited = waited;
++  os_unfair_lock_unlock(&lock);
++}
++
++void
++frame_log_present(id<MTLCommandBuffer> cmdbuf, id<MTLDrawable> drawable) {
++  os_unfair_lock_lock(&lock);
++  struct buffer *b = find(cmdbuf);
++  uint64_t number = b ? b->frame : frame;
++  CFTimeInterval got = drawable_got, waited = drawable_waited;
++  if (b)
++    b->presents = true;
++  present_queue = [cmdbuf commandQueue];
++  os_unfair_lock_unlock(&lock);
++  [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++    CFTimeInterval at = [shown presentedTime];
++    dispatch_async(writer, ^{
++      fprintf(file, "D\t%llu\t%.1f\t%.1f\t%.1f\n", number, since_start(got), waited * 1e6, since_start(at));
++      written();
++    });
++  }];
++}
++
++static void
++write_pass(struct buffer *b, uint32_t index, const MTLCounterResultTimestamp *times, double first, double last) {
++  struct pass *p = &b->passes[index];
++  fprintf(file, "P\t%llu\t%llu\t%u\t%c\t%s", b->frame, b->serial, index, p->kind, p->label[0] ? p->label : "-");
++  for (unsigned i = 0; i < SAMPLES_PER_PASS; i++) {
++    // An empty pass writes no time, and a pass without a vertex or fragment
++    // stage not all of them: what is there is zero, or from an earlier frame.
++    double at = times && p->sample >= 0 ? times[p->sample + i].timestamp / 1e9 : 0;
++    if (at >= first - 1e-6 && at <= last + 1e-6)
++      fprintf(file, "\t%.1f", since_start(at));
++    else
++      fputs("\t-", file);
++  }
++  for (unsigned i = 0; i < COUNTS; i++)
++    fprintf(file, "\t%llu", p->counts[i]);
++  fprintf(file, "\t%ux%u\t%s\t%s\n", p->width, p->height, p->text[0] ? p->text : "-",
++          p->shader && p->shader[0] ? p->shader : "-");
++}
++
++static void
++write_buffer(struct buffer *b, double scheduling, double scheduled, double first, double last) {
++  fprintf(file, "C\t%llu\t%llu\t%u\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f", b->frame, b->serial, b->queue,
++          since_start(b->made), since_start(b->committed), since_start(scheduling), since_start(scheduled),
++          since_start(first), since_start(last));
++  for (unsigned i = 0; i < 4; i++)
++    fprintf(file, "\t%u", b->kinds[i]);
++  for (unsigned i = 0; i < COUNTS; i++)
++    fprintf(file, "\t%llu", b->counts[i]);
++  fprintf(file, "\t%d\t%d\n", b->presents, b->timed + b->apart);
++
++  if (b->timed) {
++    uint32_t count = b->kinds[0] + b->kinds[1] + b->kinds[2] + b->kinds[3];
++    NSData *data = [b->samples->buffer resolveCounterRange:NSMakeRange(0, TIMED_PASSES * SAMPLES_PER_PASS)];
++    const MTLCounterResultTimestamp *times =
++        [data length] == TIMED_PASSES * SAMPLES_PER_PASS * sizeof(*times) ? [data bytes] : NULL;
++    for (uint32_t i = 0; i < count; i++)
++      write_pass(b, i, times, first, last);
++    os_unfair_lock_lock(&lock);
++    b->samples->users--;
++    os_unfair_lock_unlock(&lock);
++  }
++  free(b->passes);
++  free(b);
++  written();
++}
++
++void
++frame_log_commit(id<MTLCommandBuffer> cmdbuf) {
++  os_unfair_lock_lock(&lock);
++  struct buffer **link = &open_buffers, *b;
++  while (*link && (*link)->cmdbuf != cmdbuf)
++    link = &(*link)->next;
++  b = *link;
++  if (b) {
++    *link = b->next;
++    if (b->presents) {
++      frame++;
++      if (frame_samples) {
++        frame_samples->users--;
++        frame_samples = NULL;
++      }
++    }
++  }
++  os_unfair_lock_unlock(&lock);
++  if (!b)
++    return;
++  b->committed = CACurrentMediaTime();
++  [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) {
++    double scheduling = [done kernelStartTime], scheduled = [done kernelEndTime];
++    double first = [done GPUStartTime], last = [done GPUEndTime];
++    // waitUntilCompleted returns after this block, so the rest happens elsewhere.
++    dispatch_async(writer, ^{ write_buffer(b, scheduling, scheduled, first, last); });
++  }];
++}
++
++int
++_WMTFrameLogStart(void *obj) {
++  struct unixcall_wmtframelogstart *params = obj;
++  os_unfair_lock_lock(&lock);
++  if (!frame_log_on && (file = fopen(params->path.ptr, "w"))) {
++    time_t now = time(NULL);
++    char when[32];
++    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", localtime(&now));
++    start = flushed = CACurrentMediaTime();
++    timed_every = params->timed_every;
++    writer = dispatch_queue_create("dxmt.frame-log", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_UTILITY, 0));
++    fprintf(file,
++            "# DXMT's frame log, 3. Started %s. Passes timed in %d frames of every %u. Microseconds since the start.\n"
++            "#C\tframe\tbuffer\tqueue\tmade\tcommitted\tscheduling\tscheduled\tgpu start\tgpu end\trender\tcompute\tblit\tother"
++            "\tdraws\tindirect\tvertices\tpipelines\tbarriers\tcopies\tpresents\ttimed (2: one pass at a time)\n"
++            "#P\tframe\tbuffer\tpass\tkind\tlabel\tstart\tend\tfragment start\tfragment end"
++            "\tdraws\tindirect\tvertices\tpipelines\tbarriers\tcopies\tlargest viewport"
++            "\twhat (attachment=Metal pixel format:size:load and store, or dispatches)\tshader (when it has one)\n"
++            "#D\tframe\tgot a drawable\twaited for it\tshown (0: never)\n",
++            when, timed_every ? TIMED_FRAMES : 0, timed_every > TIMED_FRAMES ? timed_every : TIMED_FRAMES);
++    frame_log_on = true;
++  }
++  params->ret = frame_log_on;
++  os_unfair_lock_unlock(&lock);
++  return 0;
++}
++
++/* A line the Direct3D side wrote, with the time and the calling thread's own
++ * CPU time so far added to its end. */
++int
++_WMTFrameLogLine(void *obj) {
++  struct unixcall_wmtframelogline *params = obj;
++  if (!frame_log_on)
++    return 0;
++  double now = since_start(CACurrentMediaTime()), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e3;
++  char *line = strdup(params->line.ptr);
++  dispatch_async(writer, ^{
++    if (line[0] == '#')
++      fprintf(file, "%s\tat\tthread's CPU\n", line);
++    else
++      fprintf(file, "%s\t%.1f\t%.1f\n", line, now, cpu);
++    free(line);
++    written();
++  });
++  return 0;
++}
+--- /dev/null
++++ b/src/winemetal/unix/frame_log.h
+@@ -0,0 +1,46 @@
++/*
++ * Where each frame's time goes, written to a file as a game runs.
++ *
++ * Every Metal command buffer and encoder DXMT makes is made in this folder, so
++ * the hooks are here, once for every version of Direct3D. They are off, one
++ * untaken branch each, until WMTFrameLogStart.
++ */
++
++#pragma once
++
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include "../winemetal.h"
++
++extern bool frame_log_on;
++
++#define FRAME_LOG(call) do { if (__builtin_expect(frame_log_on, 0)) { call; } } while (0)
++
++void frame_log_command_buffer(id<MTLCommandBuffer> cmdbuf);
++void frame_log_commit(id<MTLCommandBuffer> cmdbuf);
++
++/* Between making a pass's descriptor and its encoder: on a frame whose passes
++ * are timed, the descriptor gets a place for the GPU to write times to. */
++void frame_log_render(id<MTLCommandBuffer> cmdbuf, MTLRenderPassDescriptor *descriptor);
++void frame_log_compute(id<MTLCommandBuffer> cmdbuf, MTLComputePassDescriptor *descriptor);
++void frame_log_blit(id<MTLCommandBuffer> cmdbuf, MTLBlitPassDescriptor *descriptor);
++/* A pass that is not timed: MetalFX's, or the one that writes a game's own timestamp. */
++void frame_log_other(id<MTLCommandBuffer> cmdbuf, const char *label);
++/* The encoder of the pass just described, which the counts below belong to. */
++void frame_log_encoder(id<MTLCommandBuffer> cmdbuf, id encoder);
++void frame_log_label(id encoder, NSString *label);
++void frame_log_end(id encoder);
++
++/* A pipeline's name is its pixel or compute shader's: DXMT names those after
++ * their bytecode, so a game's pass has the same name in every run. */
++void frame_log_pipeline(obj_handle_t pipeline, id<MTLFunction> shader);
++
++/* What is in a list of commands, read once before it is encoded. */
++void frame_log_render_commands(id encoder, const struct wmtcmd_base *next);
++void frame_log_compute_commands(id encoder, const struct wmtcmd_base *next);
++void frame_log_blit_commands(id encoder, const struct wmtcmd_base *next);
++
++void frame_log_drawable(CFTimeInterval waited);
++void frame_log_present(id<MTLCommandBuffer> cmdbuf, id<MTLDrawable> drawable);
+--- a/src/winemetal/unix/meson.build
++++ b/src/winemetal/unix/meson.build
+@@ -1,6 +1,7 @@
+ winemetal_unix_src = [
+   'winemetal_unix.c',
+   'cache.c',
++  'frame_log.c',
+ ]
+ 
+ if wine_build_path != ''
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -12,6 +12,7 @@
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
++#include "frame_log.h"
+ 
+ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+@@ -107,12 +108,14 @@
+ _MTLCommandQueue_commandBuffer(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+   params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
++  FRAME_LOG(frame_log_command_buffer((id<MTLCommandBuffer>)params->ret));
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_commit(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
++  FRAME_LOG(frame_log_commit((id<MTLCommandBuffer>)params->handle));
+   [(id<MTLCommandBuffer>)params->handle commit];
+   return STATUS_SUCCESS;
+ }
+@@ -389,6 +392,7 @@
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+   params->ret_pso =
+       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
++  FRAME_LOG(frame_log_pipeline(params->ret_pso, descriptor.computeFunction));
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+@@ -401,15 +405,34 @@
+ static NTSTATUS
+ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
++  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
++  if (__builtin_expect(frame_log_on, 0)) {
++    MTLBlitPassDescriptor *descriptor = [[MTLBlitPassDescriptor alloc] init];
++    frame_log_blit(cmdbuf, descriptor);
++    params->ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:descriptor];
++    frame_log_encoder(cmdbuf, (id)params->ret);
++    [descriptor release];
++    return STATUS_SUCCESS;
++  }
++  params->ret = (obj_handle_t)[cmdbuf blitCommandEncoder];
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
+-      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
++  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
++  MTLDispatchType type = params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
++  if (__builtin_expect(frame_log_on, 0)) {
++    MTLComputePassDescriptor *descriptor = [[MTLComputePassDescriptor alloc] init];
++    descriptor.dispatchType = type;
++    frame_log_compute(cmdbuf, descriptor);
++    params->ret = (obj_handle_t)[cmdbuf computeCommandEncoderWithDescriptor:descriptor];
++    frame_log_encoder(cmdbuf, (id)params->ret);
++    [descriptor release];
++    return STATUS_SUCCESS;
++  }
++  params->ret = (obj_handle_t)[cmdbuf computeCommandEncoderWithDispatchType:type];
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -466,7 +489,9 @@
+     descriptor.tileHeight = info->tile_height;
+   }
+ 
++  FRAME_LOG(frame_log_render((id<MTLCommandBuffer>)params->handle, descriptor));
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
++  FRAME_LOG(frame_log_encoder((id<MTLCommandBuffer>)params->handle, (id)params->ret));
+ 
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -475,6 +500,7 @@
+ static NTSTATUS
+ _MTLCommandEncoder_endEncoding(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
++  FRAME_LOG(frame_log_end((id)params->handle));
+   [(id<MTLCommandEncoder>)params->handle endEncoding];
+   return STATUS_SUCCESS;
+ }
+@@ -574,6 +600,7 @@
+                                                                                               options:options
+                                                                                            reflection:nil
+                                                                                                 error:&err];
++  FRAME_LOG(frame_log_pipeline(params->ret_pso, descriptor.fragmentFunction ?: descriptor.vertexFunction));
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+@@ -645,6 +672,7 @@
+                                                                                                   options:options
+                                                                                                reflection:nil
+                                                                                                     error:&err];
++  FRAME_LOG(frame_log_pipeline(params->ret_pso, descriptor.fragmentFunction ?: descriptor.meshFunction));
+   params->ret_error = (obj_handle_t)[err retain];
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+@@ -664,6 +692,7 @@
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+   const struct wmtcmd_base *next = params->cmd_head.ptr;
+   id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
++  FRAME_LOG(frame_log_blit_commands(encoder, next));
+   while (next) {
+     switch ((enum WMTBlitCommandType)next->type) {
+     default:
+@@ -798,6 +827,7 @@
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+   const struct wmtcmd_base *next = params->cmd_head.ptr;
+   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
++  FRAME_LOG(frame_log_compute_commands(encoder, next));
+   MTLSize threadgroup_size = {0, 0, 0};
+   while (next) {
+     switch ((enum WMTComputeCommandType)next->type) {
+@@ -889,6 +919,7 @@
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+   const struct wmtcmd_base *next = params->cmd_head.ptr;
+   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
++  FRAME_LOG(frame_log_render_commands(encoder, next));
+   while (next) {
+     switch ((enum WMTRenderCommandType)next->type) {
+     default:
+@@ -1303,6 +1334,7 @@
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
++  FRAME_LOG(frame_log_present((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg));
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+   return STATUS_SUCCESS;
+ }
+@@ -1310,6 +1342,7 @@
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
++  FRAME_LOG(frame_log_present((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg0));
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+@@ -1497,6 +1530,7 @@
+   scaler.jitterOffsetX = props->jitter_offset_x;
+   scaler.jitterOffsetY = props->jitter_offset_y;
+   scaler.preExposure = props->pre_exposure;
++  FRAME_LOG(frame_log_other(cmdbuf, "MetalFX"));
+   [scaler encodeToCommandBuffer:cmdbuf];
+   return STATUS_SUCCESS;
+ }
+@@ -1509,6 +1543,7 @@
+   scaler.colorTexture = (id<MTLTexture>)params->color;
+   scaler.outputTexture = (id<MTLTexture>)params->output;
+   scaler.fence = (id<MTLFence>)params->fence;
++  FRAME_LOG(frame_log_other(cmdbuf, "MetalFX"));
+   [scaler encodeToCommandBuffer:cmdbuf];
+   return STATUS_SUCCESS;
+ }
+@@ -1602,7 +1637,9 @@
+ static NTSTATUS
+ _MetalLayer_nextDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
++  CFTimeInterval asked = frame_log_on ? CACurrentMediaTime() : 0;
+   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
++  FRAME_LOG(frame_log_drawable(CACurrentMediaTime() - asked));
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1848,6 +1885,7 @@
+ static NTSTATUS
+ _MTLCommandEncoder_setLabel(void *args) {
+   struct unixcall_generic_obj_obj_noret *params = args;
++  FRAME_LOG(frame_log_label((id)params->handle, (NSString *)params->arg));
+   [(id<MTLCommandEncoder>)params->handle setLabel:(NSString *)params->arg];
+   return STATUS_SUCCESS;
+ }
+@@ -2892,7 +2930,9 @@
+     desc.endOfEncoderSampleIndex = attachments[i].end_of_encoder_sample_index;
+   }
+ 
++  FRAME_LOG(frame_log_other(cmdbuf, "timestamp"));
+   params->ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:blit_desc];
++  FRAME_LOG(frame_log_encoder(cmdbuf, (id)params->ret));
+ 
+   [blit_desc release];
+   return STATUS_SUCCESS;
+@@ -3190,6 +3230,13 @@
+ NTSTATUS _CacheWriter_alloc_init(void *obj);
+ NTSTATUS _CacheWriter_set(void *obj);
+ NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
++
++/*
++ * Definition from frame_log.c
++ */
++
++NTSTATUS _WMTFrameLogStart(void *obj);
++NTSTATUS _WMTFrameLogLine(void *obj);
+ 
+ const void *__wine_unix_call_funcs[] = {
+     &_NSObject_retain,
+@@ -3338,6 +3385,8 @@
+     &_MTLDevice_newIndirectCommandBuffer,
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
++    &_WMTFrameLogStart,
++    &_WMTFrameLogLine,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3488,5 +3537,7 @@
+     &_MTLDevice_newIndirectCommandBuffer,
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
++    &_WMTFrameLogStart,
++    &_WMTFrameLogLine,
+ };
+ #endif
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2156,4 +2156,12 @@
+     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
+ );
+ 
+-#endif
+\ No newline at end of file
++/* Where each frame's time goes, written to a file as a game runs (what is in it:
++ * unix/frame_log.c). One log a process; true when there is one. Of every
++ * timed_every frames, six have their passes timed on the GPU too, 0 for none. */
++WINEMETAL_API bool WMTFrameLogStart(const char *path, uint32_t timed_every);
++/* A line of the Direct3D side's own: a letter, then what it knows, separated by
++ * tabs. The time and the calling thread's CPU time so far are added to its end. */
++WINEMETAL_API void WMTFrameLogLine(const char *line);
++
++#endif
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1332,3 +1332,20 @@
+   params.bytes_per_image = bytes_per_image;
+   UNIX_CALL(145, &params);
+ }
++
++WINEMETAL_API bool
++WMTFrameLogStart(const char *path, uint32_t timed_every) {
++  struct unixcall_wmtframelogstart params;
++  WMT_MEMPTR_SET(params.path, path);
++  params.timed_every = timed_every;
++  params.ret = 0;
++  UNIX_CALL(146, &params);
++  return params.ret;
++}
++
++WINEMETAL_API void
++WMTFrameLogLine(const char *line) {
++  struct unixcall_wmtframelogline params;
++  WMT_MEMPTR_SET(params.line, line);
++  UNIX_CALL(147, &params);
++}
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -434,8 +434,18 @@
+   uint64_t max_count;
+   uint64_t options;
+   obj_handle_t ret;
++};
++
++struct unixcall_wmtframelogstart {
++  struct WMTConstMemoryPointer path;
++  uint32_t timed_every;
++  uint32_t ret;
+ };
+ 
++struct unixcall_wmtframelogline {
++  struct WMTConstMemoryPointer line;
++};
++
+ #pragma pack(pop)
+ 
+ #endif

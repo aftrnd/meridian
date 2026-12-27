@@ -1,0 +1,102 @@
+dxmt: An atomic operation outside a buffer's view changes nothing.
+
+Atomics on raw and structured buffers had no check against the end of the view,
+nor had a compare and exchange on a typed one: an element past the end changed
+whatever memory lay there, beside the buffer or in another one. "Out of bounds
+addressing on u# causes nothing to be written to memory" (Direct3D 11.3
+functional specification, 22.17.8 to 22.17.28). They now go through the same
+check as reads and writes (patch 0008 for structured buffers).
+
+run-shaders.sh tries atomics inside, at the end of and past such views. Before,
+the first element past the end was changed in each of them.
+
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2392,19 +2392,12 @@
+ }
+ 
+ llvm::Value *
+-Converter::LoadAtomicOpAddress(const AtomicBufferResourceHandle &Handle, const SrcOperand &Address) {
+-  if (Handle.StructureStride > 0) {
++Converter::LoadAtomicPointer(AtomicBufferResourceHandle &Buffer, const SrcOperand &Address) {
++  if (Buffer.StructureStride > 0) {
+     auto Address2D = LoadOperand(Address, kMaskVecXY);
+-    return ir.CreateLShr(
+-        ir.CreateAdd(
+-            ir.CreateMul(ir.getInt32(Handle.StructureStride), ExtractElement(Address2D, 0)),
+-            ExtractElement(Address2D, 1)
+-        ),
+-        2
+-    );
++    return CreateStructuredPointer(Buffer, ExtractElement(Address2D, 0), ExtractElement(Address2D, 1), 0, 1);
+   }
+-  auto Address1D = LoadOperand(Address, kMaskComponentX);
+-  return ir.CreateLShr(Address1D, 2);
++  return CreateGEPInt32WithBoundCheck(Buffer, ir.CreateLShr(LoadOperand(Address, kMaskComponentX), 2));
+ }
+ 
+ void
+@@ -2447,8 +2440,7 @@
+   auto Buf = LoadBuffer(atomic.dst);
+ 
+   if (Buf) {
+-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
++    auto Ptr = LoadAtomicPointer(Buf.getValue(), atomic.dst_address);
+     auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
+     StoreOperand(atomic.dst_original, Value);
+     return;
+@@ -2506,8 +2498,7 @@
+   auto Buf = LoadBuffer(atomic.dst_resource);
+ 
+   if (Buf) {
+-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
++    auto Ptr = LoadAtomicPointer(Buf.getValue(), atomic.dst_address);
+     auto Value = ir.CreateAtomicCmpXchg(
+         Ptr, LoadOperand(atomic.src0, kMaskComponentX), LoadOperand(atomic.src1, kMaskComponentX), {},
+         AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
+@@ -2521,10 +2512,12 @@
+   if (Tex) {
+     llvm::Value *Address = nullptr;
+     llvm::Value *ArrayIndex = nullptr;
++    llvm::Value *OOB = nullptr;
+ 
+     switch (Tex->Logical) {
+     case Texture::texture_buffer:
+       Address = LoadOperand(atomic.dst_address, kMaskComponentX);
++      OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
+       Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
+       break;
+     case Texture::texture1d:
+@@ -2549,6 +2542,8 @@
+     default:
+       return;
+     }
++    if (OOB)
++      Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+     auto [Value, Flag_DISCARDED] = air.CreateAtomicCmpXchg(
+         Tex->Texture, Tex->Handle, Address, LoadOperand(atomic.src0, kMaskAll), LoadOperand(atomic.src1, kMaskAll),
+         ArrayIndex
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -179,7 +179,7 @@
+ 
+   llvm::Optional<UAVCounterHandle> LoadCounter(const AtomicDstOperandUAV &SrcOp);
+ 
+-  llvm::Value *LoadAtomicOpAddress(const AtomicBufferResourceHandle &Handle, const SrcOperand &Address);
++  llvm::Value *LoadAtomicPointer(AtomicBufferResourceHandle &Buffer, const SrcOperand &Address);
+ 
+   llvm::Optional<InterpolantHandle> LoadInterpolant(uint32_t Index);
+ 
+--- a/src/dxmt/dxmt_shader_cache.hpp
++++ b/src/dxmt/dxmt_shader_cache.hpp
+@@ -7,7 +7,7 @@
+ 
+ /// Meridian's own changes to the translator count in the last two digits, so that its shaders never share a table with
+ /// those of another build
+-constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION * 100 + 2;
++constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION * 100 + 3;
+ 
+ class ShaderCache {
+ public:

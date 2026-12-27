@@ -1,0 +1,50 @@
+A video frame is the texture its converter made.
+
+A program that wants its video in Direct3D 11 textures gives the source reader
+its device, and says how the textures are to be made on the output attributes of
+the reader's last transform: Unity 6.3 asks there for textures that its other
+device can open. Wine's video processor does make them that way. But the reader
+copied every frame into a texture of its own and gave out that one, which was not
+shared: Unity got no handle for it, and videos were black while their sound and
+their subtitles went on (No, I'm not a Human, once for each frame in its log). A
+frame that is a texture already is given out as it is now. That also saves
+reading each frame back into memory and writing it again.
+
+Wine's main branch has the same fault on Dec 22 2026. test/video.c's way
+"texture" asks the way Unity does.
+
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -1267,6 +1267,21 @@
+     return response;
+ }
+ 
++static BOOL sample_is_texture(IMFSample *sample)
++{
++    IMFDXGIBuffer *dxgi_buffer;
++    IMFMediaBuffer *buffer;
++    HRESULT hr;
++
++    if (FAILED(IMFSample_GetBufferByIndex(sample, 0, &buffer)))
++        return FALSE;
++    if (SUCCEEDED(hr = IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&dxgi_buffer)))
++        IMFDXGIBuffer_Release(dxgi_buffer);
++    IMFMediaBuffer_Release(buffer);
++
++    return SUCCEEDED(hr);
++}
++
+ static struct stream_response *media_stream_pop_response(struct source_reader *reader, struct media_stream *stream)
+ {
+     struct stream_response *response;
+@@ -1281,7 +1296,9 @@
+         if (!stream && response->stream_index < reader->stream_count)
+             stream = &reader->streams[response->stream_index];
+ 
+-        if (response->sample && stream->allocator)
++        /* A transform that uses the device returns textures, made as its output attributes ask for:
++         * the application gets those. The reader's own are for samples in memory. */
++        if (response->sample && stream->allocator && !sample_is_texture(response->sample))
+         {
+             /* Return allocation error to the caller, while keeping original response sample in for later. */
+             if (SUCCEEDED(hr = IMFVideoSampleAllocatorEx_AllocateSample(stream->allocator, &sample)))

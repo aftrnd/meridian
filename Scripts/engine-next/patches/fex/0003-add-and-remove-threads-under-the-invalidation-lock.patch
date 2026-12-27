@@ -1,0 +1,98 @@
+Windows: Add and remove threads only with the code invalidation mutex held.
+
+The map of threads is guarded by ThreadCreationMutex, but one path walks it
+without: a program that changes its own code from translated code
+(MonoBackpatcherWrite, RemoveCustomIREntrypoint, ThreadRemoveCodeEntry) calls
+InvalidateGuestCodeRange, which goes through all threads with only the code
+invalidation mutex. When another thread starts or ends at that moment the
+walk meets an entry that is going away and reads from a null pointer, in
+InvalidateThreadCachedCodeRange. The fault leaves FEX with the mutex held for
+writing, and everything that needs new code waits forever.
+
+Unity games do this: their Mono writes the address of a function into its
+callers while threads come and go, most of all when the player quits. A game
+froze on quitting with exactly this mutex held, and test/mono.cs, which
+quits a game's own Mono runtime in the middle of its work, hung at that place
+(Dec 15 2026). With the walk slowed down it hung in 40 of 40 runs, and with
+this patch in none of 40.
+
+Taking ThreadCreationMutex in that path instead would risk a deadlock at the
+end of a process: SuspendAllThreads holds it while it waits for threads that
+run translated code to stop. Every walk already holds the code invalidation
+mutex, so changing the map under it as well is enough, and the order of the
+two is the one used everywhere else.
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -155,7 +155,9 @@
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+ std::recursive_mutex ThreadCreationMutex;
+-// Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
++// Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing.
++// Adding or removing a thread also needs the context's code invalidation mutex: code invalidation walks this map
++// with that one held, and not always with `ThreadCreationMutex` (`InvalidateGuestCodeRange`, from the JIT).
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 
+ std::pair<NTSTATUS, ThreadCPUArea> GetThreadCPUArea(HANDLE Thread) {
+@@ -1299,7 +1301,10 @@
+ 
+   {
+     auto ThreadTID = GetCurrentThreadId();
+-    Threads.emplace(ThreadTID, Thread);
++    {
++      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++      Threads.emplace(ThreadTID, Thread);
++    }
+     if (StatAllocHandler) {
+       Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
+     }
+@@ -1346,7 +1351,10 @@
+       return STATUS_SUCCESS;
+     }
+ 
+-    Threads.erase(it);
++    {
++      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++      Threads.erase(it);
++    }
+     if (StatAllocHandler) {
+       StatAllocHandler->DeallocateSlot(CPUArea.ThreadState()->ThreadStats);
+     }
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -147,7 +147,9 @@
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+ std::mutex ThreadCreationMutex;
+-// Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
++// Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing.
++// Adding or removing a thread also needs the context's code invalidation mutex: code invalidation walks this map
++// with that one held, and not always with `ThreadCreationMutex` (`InvalidateGuestCodeRange`, from the JIT).
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 
+ decltype(__wine_unix_call_dispatcher) WineUnixCall;
+@@ -783,7 +785,10 @@
+   auto ThreadTID = GetCurrentThreadId();
+   Thread->FrontendPtr = new FrontendThreadData(
+     TLS, FEX::Windows::DupHandle(GetCurrentThread(), THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT));
+-  Threads.emplace(ThreadTID, Thread);
++  {
++    std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++    Threads.emplace(ThreadTID, Thread);
++  }
+   if (StatAllocHandler) {
+     Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
+   }
+@@ -826,7 +831,10 @@
+       return;
+     }
+ 
+-    Threads.erase(it);
++    {
++      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++      Threads.erase(it);
++    }
+     if (StatAllocHandler) {
+       StatAllocHandler->DeallocateSlot(TLS.ThreadState()->ThreadStats);
+     }

@@ -1,0 +1,198 @@
+Windows: Don't hold the lock between two notices from another process.
+
+When a thread changes its own process's memory, Windows tells the emulator
+before and after, on that thread, and the emulator holds its lock from one to
+the other. When another process does it (VirtualAllocEx, VirtualProtectEx,
+VirtualFreeEx: launchers, overlays, mod loaders, trainers), both notices go
+into a list that the threads of this process take in as they come by. The
+first could be taken in before the second was there, so one thread took the
+lock and went on running the program with it, and another thread gave up a lock
+it didn't hold. From then on threads waited for each other: an Unreal game
+stood still at one start in five with a tool attached, and test/reach.c, which
+does it on purpose, never got to its end in either bitness.
+
+A notice from another process now takes the lock for itself, and only the one
+from after the change does anything (Dec 16 2026).
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -140,6 +140,7 @@ struct ThreadCPUArea {
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   bool InLockedRWXRead {};
++  bool InCrossProcessWork {};
+   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {}
+ };
+@@ -174,6 +175,22 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
+   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+ }
+ 
++// Another process that changes this one's memory leaves two notices, one from before the change and one from after. Whichever
++// threads next come by take them in, often two different ones, so `ThreadCreationMutex` can't be held from one to the other
++// as it is around a thread's own calls: only the notice from after takes it.
++void ProcessCrossProcessWork() {
++  auto& InCrossProcessWork = GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork;
++  const bool Before = std::exchange(InCrossProcessWork, true);
++  ProcessPendingCrossProcessEmulatorWork();
++  InCrossProcessWork = Before;
++}
++
++void LockForMemoryNotice(bool After) {
++  if (After == GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork) {
++    ThreadCreationMutex.lock();
++  }
++}
++
+ bool IsEmulatorStackAddress(const ThreadCPUArea CPUArea, uint64_t Address) {
+   return Address <= CPUArea.EmulatorStackBase() && Address >= CPUArea.EmulatorStackLimit();
+ }
+@@ -699,7 +716,7 @@ public:
+   ECSyscallHandler() = default;
+ 
+   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
+-    ProcessPendingCrossProcessEmulatorWork();
++    ProcessCrossProcessWork();
+ 
+     // Manually raise an exeption with the current JIT state packed into a native context, ntdll handles this and
+     // reenters the JIT (see dlls/ntdll/signal_arm64ec.c in wine).
+@@ -741,13 +758,13 @@ public:
+   }
+ 
+   void PreCompile() override {
+-    ProcessPendingCrossProcessEmulatorWork();
++    ProcessCrossProcessWork();
+   }
+ };
+ } // namespace Exception
+ 
+ extern "C" void SyncThreadContext(CONTEXT* Context) {
+-  ProcessPendingCrossProcessEmulatorWork();
++  ProcessCrossProcessWork();
+   auto* Thread = GetCPUArea().ThreadState();
+   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
+   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
+@@ -1095,9 +1112,8 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+     return;
+   }
+ 
+-  if (!After) {
+-    ThreadCreationMutex.lock();
+-  } else {
++  LockForMemoryNotice(After);
++  if (After) {
+     // MEM_RESET(_UNDO) ignores the passed permissions.
+     // MEM_RESERVE doesn't actually allow anything to use the memory.
+     const bool WasSuccess = Status == STATUS_SUCCESS;
+@@ -1118,9 +1134,8 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+     return;
+   }
+ 
+-  if (!After) {
+-    ThreadCreationMutex.lock();
+-  } else {
++  LockForMemoryNotice(After);
++  if (After) {
+     if (!Status) {
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }
+@@ -1133,9 +1148,8 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     return;
+   }
+ 
+-  if (!After) {
+-    ThreadCreationMutex.lock();
+-  } else {
++  LockForMemoryNotice(After);
++  if (After) {
+     if (!Status) {
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+     }
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -118,6 +118,7 @@ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   EXCEPTION_RECORD TmpRecord {};
+   bool InLockedRWXRead {};
++  bool InCrossProcessWork {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+ 
+   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+@@ -168,6 +169,23 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
+   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+ }
+ 
++// Another process that changes this one's memory leaves two notices, one from before the change and one from after. Whichever
++// threads next come by take them in, often two different ones, so `ThreadCreationMutex` can't be held from one to the other
++// as it is around a thread's own calls: only the notice from after takes it.
++void ProcessCrossProcessWork() {
++  auto& InCrossProcessWork = GetFrontendThreadData(GetTLS().ThreadState())->InCrossProcessWork;
++  const bool Before = std::exchange(InCrossProcessWork, true);
++  Wow64ProcessPendingCrossProcessItems();
++  InCrossProcessWork = Before;
++}
++
++void LockForMemoryNotice(bool After) {
++  auto* Thread = GetTLS().ThreadState();
++  if (After == (Thread && GetFrontendThreadData(Thread)->InCrossProcessWork)) {
++    ThreadCreationMutex.lock();
++  }
++}
++
+ uint64_t GetWowTEB(void* TEB) {
+   static constexpr size_t WowTEBOffsetMemberOffset {0x180c};
+   return static_cast<uint64_t>(
+@@ -570,7 +588,7 @@ public:
+ 
+       Context::FlushThreadStateContext();
+       Context::UnlockJITContext();
+-      Wow64ProcessPendingCrossProcessItems();
++      ProcessCrossProcessWork();
+       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+@@ -611,7 +629,7 @@ public:
+   }
+ 
+   void PreCompile() override {
+-    Wow64ProcessPendingCrossProcessItems();
++    ProcessCrossProcessWork();
+   }
+ };
+ 
+@@ -1015,9 +1033,8 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
+ }
+ 
+ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
+-  if (!After) {
+-    ThreadCreationMutex.lock();
+-  } else {
++  LockForMemoryNotice(After);
++  if (After) {
+     // MEM_RESET(_UNDO) ignores the passed permissions.
+     // MEM_RESERVE doesn't actually allow anything to use the memory.
+     const bool WasSuccess = Status == STATUS_SUCCESS;
+@@ -1034,9 +1051,8 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
+ }
+ 
+ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
+-  if (!After) {
+-    ThreadCreationMutex.lock();
+-  } else {
++  LockForMemoryNotice(After);
++  if (After) {
+     if (!Status) {
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+     }
+@@ -1045,9 +1061,8 @@ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL Af
+ }
+ 
+ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {
+-  if (!After) {
+-    ThreadCreationMutex.lock();
+-  } else {
++  LockForMemoryNotice(After);
++  if (After) {
+     if (!Status) {
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }

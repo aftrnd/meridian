@@ -1,0 +1,108 @@
+server, ntdll: Take a killed thread's number out of what it waited for.
+
+A thread that waits for several objects leaves its number in each of them, and
+whoever signals one wakes the thread behind the first number that isn't away. A
+thread that is killed while it waits never takes its numbers out. That was
+harmless as long as it counted as away. But after 1,024 more deaths the server
+gives the number to a new thread, and from then on a signal could be counted as
+taken by a thread that wasn't waiting for that object at all. An event that
+releases one waiter then stayed set, with every waiter asleep, and setting it
+again woke nobody.
+
+The server now takes the number out of those objects before it gives it to
+somebody else, and whoever signals looks whether the thread is away before
+taking the number, not after.
+
+test/sync.c stood still in its part with killed threads in about one run of
+eight on a busy Mac. With numbers reused after 100 deaths instead of 1,024, 51
+of 60 runs went wrong before and none after (Dec 20 2026).
+
+And when a thread is killed, or suspended, between taking a waiter's number out
+and waking it, whoever finds it so wakes those that wait for the object by what
+they wait for, not only by the numbers that are left in it.
+
+--- a/include/wine/mac_sync.h	2026-12-20 02:33:07
++++ b/include/wine/mac_sync.h	2026-12-20 02:33:10
+@@ -45,7 +45,8 @@
+  * - A thread that gets suspended or killed says so first ("away"), then finishes
+  *   what it was doing for others: it wakes the waiters of an object it is just
+  *   signaling, and the next waiter of an object it was woken for. Whoever signals
+- *   doesn't count a thread that is away.
++ *   doesn't count a thread that is away. Before a dead thread's number goes to a
++ *   new one, the server takes it out of the objects the dead one was waiting for.
+  *
+  * - Setting an event that stays signaled releases everyone who is waiting, even
+  *   if it is reset before they get to look. So it counts how often it was set,
+@@ -127,7 +128,7 @@
+         os_sync_wake_by_address_any( &thread->wake, sizeof(thread->wake), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+ }
+ 
+-/* wake the threads that found no free waiters entry */
++/* wake the threads that wait without a waiters entry, because none was free or it was taken out */
+ static inline void mac_sync_wake_crowd( struct mac_sync_memory *memory, unsigned int index )
+ {
+     unsigned int i, j, count = mac_load( &memory->threads );
+@@ -168,11 +169,13 @@
+     {
+         unsigned short waiter = mac_load( &object->waiters[i] );
+         struct mac_sync_thread *thread = &memory->thread[waiter & ~MAC_SYNC_WAIT_ALL];
++        unsigned int away;
+ 
+         if (!waiter || (!count && !(waiter & MAC_SYNC_WAIT_ALL))) continue;
++        away = mac_load( &thread->away );  /* before the entry is gone: the number may be reused after that */
+         if (!mac_cas( &object->waiters[i], &waiter, 0 )) continue;
+         mac_sync_wake_thread( thread );
+-        if (count != ~0u && !(waiter & MAC_SYNC_WAIT_ALL) && !mac_load( &thread->away )) count--;
++        if (count != ~0u && !(waiter & MAC_SYNC_WAIT_ALL) && !away) count--;
+     }
+ 
+     if ((crowded = mac_load( &object->crowded )) && (count || (crowded & 2)))
+@@ -186,7 +189,12 @@
+ 
+     mac_store( &thread->away, 1 );
+ 
+-    if ((index = mac_load( &thread->signals )) && index < MAC_SYNC_OBJECTS) mac_sync_wake( memory, index, ~0u );
++    if ((index = mac_load( &thread->signals )) && index < MAC_SYNC_OBJECTS)
++    {
++        mac_sync_wake( memory, index, ~0u );
++        /* and those that it took out of the waiters, but may not have woken yet */
++        mac_sync_wake_crowd( memory, index );
++    }
+ 
+     for (i = 0; i < sizeof(thread->waits) / sizeof(thread->waits[0]); i++)
+     {
+--- a/server/inproc_sync.c	2026-12-20 02:33:07
++++ b/server/inproc_sync.c	2026-12-20 02:33:10
+@@ -352,6 +352,24 @@
+ static unsigned short dead_threads[MAC_SYNC_THREADS];
+ static unsigned int dead_threads_head, dead_threads_tail;
+ 
++/* Take the number of a thread that was killed out of the objects it was waiting for.
++ * Whoever signals one of them would count on the next thread that has the number. */
++static void forget_waiter( unsigned int index )
++{
++    struct mac_sync_thread *thread = &memory->thread[index];
++    unsigned int i, j, wait;
++
++    for (i = 0; i < ARRAY_SIZE(thread->waits) && (wait = mac_load( &thread->waits[i] )); i++)
++    {
++        if (wait >= MAC_SYNC_OBJECTS) continue;
++        for (j = 0; j < ARRAY_SIZE(memory->object[wait].waiters); j++)
++        {
++            unsigned short waiter = mac_load( &memory->object[wait].waiters[j] );
++            if ((waiter & ~MAC_SYNC_WAIT_ALL) == index) mac_cas( &memory->object[wait].waiters[j], &waiter, 0 );
++        }
++    }
++}
++
+ static unsigned int alloc_thread_index(void)
+ {
+     unsigned int index, next = max( memory->threads, 1 );
+@@ -366,6 +384,7 @@
+     index = dead_threads[dead_threads_head++ % MAC_SYNC_THREADS];
+ 
+     /* what the last one was doing when it was killed */
++    forget_waiter( index );
+     thread = &memory->thread[index];
+     mac_store( &thread->alert, 0 );
+     mac_store( &thread->asleep, 0 );

@@ -1,0 +1,81 @@
+dxmt: At most two frames wait for the GPU, and 0 is the default again.
+
+After each frame a game presents, DXMT lets the CPU run ahead of the GPU by
+max_latency_ frames, 3 as on Windows. When the GPU is the limit, every one of
+those frames is input delay. Now at most 2 wait unless dxgi.maxQueuedFrames
+says otherwise (1 to 16); a game that asks for fewer still gets fewer. Alloy
+measured 52.5, 77.6 and 104.5 ms from input to screen with 1, 2 and 3 frames
+in a Direct3D 11 test on an M4; 2 kept the full frame rate, 1 cost up to
+about 2% of it (Dec 2026). Alloy uses 2.
+
+A game that asks for 0 now gets the default, as on Windows and in DXVK; DXMT
+kept the 0 and then waited for every frame before the next one began. A
+request over 16 fails with DXGI_ERROR_INVALID_CALL, as in DXVK.
+GetMaximumFrameLatency returns what the game asked for.
+
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -170,7 +170,12 @@
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+   uint64_t encoder_seq = 1;
+   uint64_t frame_count = 0;
+-  uint32_t max_latency_ = 3;
++  // Frames the CPU may queue ahead of the GPU: what the game asks for (3, as
++  // on Windows, unless it calls SetMaximumFrameLatency), held to at most
++  // queued_frames_limit_ (dxgi.maxQueuedFrames).
++  uint32_t requested_latency_ = 3;
++  uint32_t queued_frames_limit_ = 2;
++  uint32_t max_latency_ = 2;
+ 
+   dxmt::thread encodeThread;
+   dxmt::thread finishThread;
+@@ -272,9 +277,12 @@
+     statistics.at(frame_count).latency = max_latency_;
+   }
+ 
+-  uint32_t GetMaxLatency() { return max_latency_; }
++  uint32_t GetMaxLatency() { return requested_latency_; }
+ 
+-  void SetMaxLatency(uint32_t value) { max_latency_ = value; };
++  void SetMaxLatency(uint32_t value) {
++    requested_latency_ = value ? value : 3; // 0 is the default again, as on Windows
++    max_latency_ = std::min(requested_latency_, queued_frames_limit_);
++  };
+ 
+   void
+   WaitCPUFence(uint64_t seq) {
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -18,6 +18,8 @@
+  */
+ 
+ #include "dxmt_command_queue.hpp"
++#include "config/config.hpp"
++#include <algorithm>
+ #include "Metal.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+@@ -62,6 +64,12 @@
+   };
+   event = device.newSharedEvent();
+ 
++  // dxgi.maxQueuedFrames, 1 to 16: at most this many frames wait for the GPU.
++  // A game that asks for fewer gets fewer. 2 is a frame less input delay than
++  // Windows' 3, for a little throughput when the GPU is the limit.
++  queued_frames_limit_ = std::clamp(Config::getInstance().getOption<int>("dxgi.maxQueuedFrames", 2), 1, 16);
++  max_latency_ = std::min(requested_latency_, queued_frames_limit_);
++
+   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
+ 
+   if (!env.empty()) {
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1266,6 +1266,8 @@
+   }
+ 
+   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT MaxLatency) override {
++    if (MaxLatency > DXGI_MAX_SWAP_CHAIN_BUFFERS)
++      return DXGI_ERROR_INVALID_CALL;
+     cmd_queue_.SetMaxLatency(MaxLatency);
+     return S_OK;
+   }

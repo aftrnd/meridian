@@ -1,0 +1,280 @@
+dxvk: Compile pipelines that cannot be linked quickly on the worker threads.
+
+With pipeline libraries DXVK links a pipeline in no time at its first draw and
+compiles the full one on a worker. A driver without them (KosmicKrisp) leaves
+only the full compile, at the draw, on the thread that replays the game's draws:
+every frame behind it waits. Portal 2, Dec 21 2026: a steady 60 frames a second
+whenever nothing was compiled, and 281 compiles that took 14.5 of 66 seconds,
+the longest stand 4 seconds; every freeze at a portal or a new room was one.
+
+dxvk.compilePipelinesInBackground (Auto: on when the device cannot use pipeline
+libraries): such a pipeline goes to the workers with high priority, and its
+draws are left out until it is there, which the context already does for a
+pipeline that failed. What is drawn with it appears a moment late, the first
+time only.
+
+A draw left out of a picture that is made once would be missing for good (a
+map, a lookup table, a shadow that is not redrawn). So a render pass can leave
+draws out only if each of its targets has been rendered to in at least four
+frames; an image counts the frames it is rendered to. Where a draw cannot be
+left out and a worker already has its pipeline, the draw waits for that worker,
+or compiles it itself if no worker has started.
+
+run-newpipes.sh, a 32-bit program, a new pair of shaders every fifth frame: at
+the draw 21 frames over 50 ms, the longest 344 ms; in the background none, the
+longest 9.4 ms; the picture afterwards the same; both pictures that are drawn
+once have their draw. The compiles took as long on the workers (about 0.4 s
+each) as at the draw.
+
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -37,6 +37,15 @@
+       if (m_device->config().enableDescriptorUpdateTemplates)
+         m_features.set(DxvkContextFeature::DescriptorTemplates);
+     }
++
++    // Without pipeline libraries, every new pipeline is compiled in full at
++    // its first draw. The workers can do that while the frames go on. A worker
++    // does not compile when pipeline libraries are forced on.
++    Tristate background = m_device->config().compilePipelinesInBackground;
++
++    m_deferPipelines = m_device->config().enableGraphicsPipelineLibrary != Tristate::True
++      && (background == Tristate::True
++       || (background == Tristate::Auto && !m_device->canUseGraphicsPipelineLibrary()));
+ 
+     // Init framebuffer info with default render pass in case
+     // the app does not explicitly bind any render targets
+@@ -6353,6 +6362,31 @@
+     // Otherwise, we are probably good. Post-processing and UI passes don't
+     // typically have a lot of draws, or a lot of resources per draw.
+     return true;
++  }
++
++
++  bool DxvkContext::trackRenderTargetFrames(
++    const DxvkFramebufferInfo&  framebufferInfo) {
++    // A draw left out of a picture that is made once would be missing from
++    // it for good: a map, a lookup table, a shadow that is never redrawn.
++    // A picture that has been rendered to in several frames is drawn again.
++    constexpr uint32_t MinFrameCount = 4u;
++
++    bool mayDefer = true;
++
++    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
++      const auto& colorTarget = framebufferInfo.getColorTarget(i);
++
++      if (colorTarget.view)
++        mayDefer &= colorTarget.view->image()->trackRenderFrame(m_frameCount) >= MinFrameCount;
++    }
++
++    const auto& depthTarget = framebufferInfo.getDepthTarget();
++
++    if (depthTarget.view)
++      mayDefer &= depthTarget.view->image()->trackRenderFrame(m_frameCount) >= MinFrameCount;
++
++    return mayDefer;
+   }
+ 
+ 
+@@ -6361,6 +6395,9 @@
+           DxvkRenderPassOps&    ops) {
+     const DxvkFramebufferSize fbSize = framebufferInfo.size();
+ 
++    if (m_deferPipelines)
++      m_renderPassMayDefer = this->trackRenderTargetFrames(framebufferInfo);
++
+     acquireRenderTargets(framebufferInfo, ops);
+ 
+     m_state.om.attachmentMask.clear();
+@@ -6812,7 +6849,8 @@
+                 DxvkContextFlag::GpIndependentSets);
+ 
+     // Retrieve and bind actual Vulkan pipeline handle
+-    auto pipelineInfo = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state);
++    auto pipelineInfo = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state,
++      m_deferPipelines && m_renderPassMayDefer);
+ 
+     if (unlikely(!pipelineInfo.handle))
+       return false;
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -1313,6 +1313,9 @@
+     DxvkObjects*            m_common;
+ 
+     uint64_t                m_frameCount = 0u;
++
++    bool                    m_deferPipelines = false;
++    bool                    m_renderPassMayDefer = false;
+     bool                    m_frameCaptureActive = false;
+ 
+     std::pair<uint64_t, uint64_t> m_framesToCapture = {};
+@@ -1672,6 +1675,9 @@
+ 
+     bool renderPassStartUnsynchronized();
+ 
++    bool trackRenderTargetFrames(
++      const DxvkFramebufferInfo&  framebufferInfo);
++
+     void renderPassBindFramebuffer(
+       const DxvkFramebufferInfo&  framebufferInfo,
+             DxvkRenderPassOps&    ops);
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -1107,7 +1107,8 @@
+ 
+ 
+   DxvkGraphicsPipelineHandle DxvkGraphicsPipeline::getPipelineHandle(
+-    const DxvkGraphicsPipelineStateInfo& state) {
++    const DxvkGraphicsPipelineStateInfo& state,
++          bool                           mayDefer) {
+     DxvkGraphicsPipelineInstance* instance = this->findInstance(state);
+ 
+     if (unlikely(!instance)) {
+@@ -1120,9 +1121,24 @@
+       instance = this->findInstance(state);
+ 
+       if (!instance) {
++        bool canCreateBasePipeline = this->canCreateBasePipeline(state);
++
++        if (mayDefer && !canCreateBasePipeline) {
++          // Nothing can be linked quickly for this state, and compiling it
++          // here would hold up every draw behind this one. A worker takes
++          // it, and the draw is left out until the pipeline is there.
++          instance = m_pipelines.add(state, VK_NULL_HANDLE, VK_NULL_HANDLE,
++            computeAttachmentMask(state), VK_TRUE);
++          m_stats->numGraphicsPipelines += 1;
++
++          lock.unlock();
++
++          m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::High);
++          return instance->getHandle();
++        }
++
+         // Keep pipeline object locked, at worst we're going to stall
+         // a state cache worker and the current thread needs priority.
+-        bool canCreateBasePipeline = this->canCreateBasePipeline(state);
+         instance = this->createInstance(state, canCreateBasePipeline);
+ 
+         // Unlock here since we may dispatch the pipeline to a worker,
+@@ -1133,6 +1149,15 @@
+         if (!instance->fastHandle.load())
+           m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::Low);
+       }
++    }
++
++    if (unlikely(!mayDefer && instance->isDeferred.load())) {
++      // This draw cannot be left out. Compile here, unless
++      // a worker has started on it: then wait for that worker.
++      this->compilePipeline(state);
++
++      while (instance->isDeferred.load())
++        dxvk::this_thread::yield();
+     }
+ 
+     return instance->getHandle();
+@@ -1173,6 +1198,7 @@
+ 
+     VkPipeline pipeline = this->getOptimizedPipeline(state);
+     instance->fastHandle.store(pipeline);
++    instance->isDeferred.store(VK_FALSE);
+ 
+     // Log pipeline state on error
+     if (!pipeline)
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -387,15 +387,19 @@
+     DxvkGraphicsPipelineInstance(
+             VkPipeline                      baseHandle_,
+             VkPipeline                      fastHandle_,
+-            DxvkAttachmentMask              attachments_)
++            DxvkAttachmentMask              attachments_,
++            VkBool32                        isDeferred_ = VK_FALSE)
+     : baseHandle  (baseHandle_),
+       fastHandle  (fastHandle_),
+       isCompiling (fastHandle_ != VK_NULL_HANDLE),
++      isDeferred  (isDeferred_),
+       attachments (attachments_) { }
+ 
+     std::atomic<VkPipeline>       baseHandle  = { VK_NULL_HANDLE };
+     std::atomic<VkPipeline>       fastHandle  = { VK_NULL_HANDLE };
+     std::atomic<VkBool32>         isCompiling = { VK_FALSE };
++    /// Set while the instance has no pipeline yet and a worker is to compile it
++    std::atomic<VkBool32>         isDeferred  = { VK_FALSE };
+     DxvkAttachmentMask            attachments = { };
+ 
+     DxvkGraphicsPipelineHandle getHandle() const {
+@@ -585,11 +589,15 @@
+      * 
+      * Retrieves a pipeline handle for the given pipeline
+      * state. If necessary, a new pipeline will be created.
++     * A pipeline that cannot be linked quickly may be left
++     * to a worker, and the handle is empty until it is done.
+      * \param [in] state Pipeline state vector
++     * \param [in] mayDefer Whether the draw can be left out
+      * \returns Pipeline handle and handle type
+      */
+     DxvkGraphicsPipelineHandle getPipelineHandle(
+-      const DxvkGraphicsPipelineStateInfo&    state);
++      const DxvkGraphicsPipelineStateInfo&    state,
++            bool                              mayDefer);
+     
+     /**
+      * \brief Compiles a pipeline
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -842,6 +842,22 @@
+       return m_debugName.c_str();
+     }
+ 
++    /**
++     * \brief Notes a frame in which the image is rendered to
++     *
++     * \param [in] frameId Number of the frame
++     * \returns Number of frames in which the image
++     *    has been rendered to, this one included
++     */
++    uint32_t trackRenderFrame(uint64_t frameId) {
++      if (m_renderFrameId != frameId || !m_renderFrameCount) {
++        m_renderFrameId = frameId;
++        m_renderFrameCount += 1u;
++      }
++
++      return m_renderFrameCount;
++    }
++
+   private:
+ 
+     Rc<vk::DeviceFn>            m_vkd;
+@@ -854,6 +870,9 @@
+     bool                        m_shared      = false;
+     bool                        m_stableAddress = false;
+ 
++    uint64_t                    m_renderFrameId = 0u;
++    uint32_t                    m_renderFrameCount = 0u;
++
+     bool                        m_unifiedLayoutEnabled = false;
+     bool                        m_unifiedLayoutAvailable = false;
+ 
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -17,6 +17,7 @@
+     enableNvLowLatency2   = config.getOption<Tristate>("dxvk.enableNvLowLatency2",    Tristate::Auto);
+     enablePresentTiming   = config.getOption<bool>    ("dxvk.enablePresentTiming",    true);
+     trackPipelineLifetime = config.getOption<Tristate>("dxvk.trackPipelineLifetime",  Tristate::Auto);
++    compilePipelinesInBackground = config.getOption<Tristate>("dxvk.compilePipelinesInBackground", Tristate::Auto);
+     useRawSsbo            = config.getOption<Tristate>("dxvk.useRawSsbo",             Tristate::Auto);
+     hud                   = config.getOption<std::string>("dxvk.hud", "");
+     tearFree              = config.getOption<Tristate>("dxvk.tearFree",               Tristate::Auto);
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -36,6 +36,10 @@
+     /// Enables pipeline lifetime tracking
+     Tristate trackPipelineLifetime = Tristate::Auto;
+ 
++    /// Compiles pipelines that cannot be linked quickly on the
++    /// worker threads, and leaves draws out until theirs is there
++    Tristate compilePipelinesInBackground = Tristate::Auto;
++
+     /// Shader-related options
+     Tristate useRawSsbo = Tristate::Auto;
+ 

@@ -1,0 +1,38 @@
+Without a controller, the controller driver rests.
+
+Wine's driver waits for SDL to say something, 10 ms at a time. SDL has no window
+in the driver to wait with, so it looks for itself every millisecond instead,
+for as long as Wine runs: about 1% of a core and 1,300 wake-ups a second with no
+controller plugged in. Now the driver looks ten times a second while there is
+none, and as often as before while there is one.
+
+The released engine does the same, and Wine's main branch on Dec 22 2026.
+
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -1196,6 +1196,7 @@
+ {
+     struct bus_event *result = args;
+     SDL_Event event;
++    BOOL idle;
+ 
+     /* cleanup previously returned event */
+     bus_event_cleanup(result);
+@@ -1203,7 +1204,16 @@
+     do
+     {
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
++
++        /* SDL has no window to wait with here, so while it waits it looks every
++         * millisecond. That is for controllers that are there: one that is
++         * plugged in is found soon enough ten times a second. */
++        pthread_mutex_lock(&sdl_cs);
++        idle = list_empty(&device_list);
++        pthread_mutex_unlock(&sdl_cs);
++
++        if (pSDL_WaitEventTimeout(&event, idle ? 0 : 10) != 0) process_device_event(&event);
++        else if (idle) usleep(100000);
+         else check_all_devices_effects_state();
+     } while (event.type != quit_event);
+ 

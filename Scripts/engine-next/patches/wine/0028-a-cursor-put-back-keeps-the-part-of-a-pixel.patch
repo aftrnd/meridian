@@ -1,0 +1,136 @@
+win32u: A cursor put back keeps the part of its way that the program couldn't see.
+
+A program in a lower resolution than the screen's counts the cursor in larger
+pixels than the mouse moves in. When it put the cursor back in the middle, the
+part of a pixel that it couldn't see was lost each time: with the mouse moving
+slowly, the view turned too far one way and too little the other, and drifted by
+itself. In 1280x720 on a 5120x2880 screen, a hand that went around slowly for 6
+seconds and came back to about where it began left the program 190 pixels away.
+
+SetCursorPos now keeps that part, as long as the program still finds the cursor
+exactly where it put it.
+
+A raw position can't hold all of it when one of the program's pixels isn't a
+whole number of the screen's, as with 1920x1080 on that screen or 1920x1200 on a
+MacBook Pro's. The rest is added to the mouse's next move, as soon as it's a
+whole pixel. Raw input goes without it: it's the cursor's way, not the mouse's.
+
+At 1024x576, 1280x720, 1600x900, 1920x1080 and the full resolution, with a slow
+hand and a far one, at 125 and 1000 moves a second, the program now stays at the
+same distance from the hand to within a pixel (Dec 21 2026). Moves that another
+process sends, as Steam's client does for a controller that stands in for a
+mouse, only keep what a raw position can hold.
+
+--- a/dlls/win32u/input.c	2026-12-20 23:40:00
++++ b/dlls/win32u/input.c	2026-12-21 05:24:01
+@@ -738,14 +738,47 @@
+     TRACE( "Keeping %s (%u raw frames)\n", debugstr_mouseinput( &info->mouse_motion.mi ), info->raw_mouse.count );
+     return STATUS_SUCCESS;
+ }
++
++/* Meridian: what a raw position couldn't hold of the cursor's way when a program put its cursor back (see
++ * keep_unseen_motion). It goes along with the mouse's next move, as soon as it's a whole pixel (Dec 21 2026). */
++#define PIXEL_PARTS 1024 /* positions are counted in parts of a pixel with a dpi that many times higher */
++
++static LONG unseen_x, unseen_y; /* in parts of a raw pixel */
+ 
++static int take_unseen_pixels( LONG *unseen )
++{
++    LONG parts = InterlockedExchange( unseen, 0 );
++
++    InterlockedExchangeAdd( unseen, parts % PIXEL_PARTS );
++    return parts / PIXEL_PARTS;
++}
++
+ /* NtUserSendHardwareInput, for user drivers to feed host device input to wineserver */
+ NTSTATUS send_hardware_input( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam )
+ {
+     if (input->type == INPUT_MOUSE)
+     {
+-        const struct raw_mouse empty_raw = {0}, *raw = lparam ? (void *)lparam : &empty_raw;
+-        return accum_mouse_motion( hwnd, flags, *input, raw );
++        struct raw_mouse own_raw = {0}, *raw = lparam ? (void *)lparam : &own_raw;
++        INPUT move = *input;
++
++        if (move.mi.dwFlags & MOUSEEVENTF_ABSOLUTE) unseen_x = unseen_y = 0;
++        else if (move.mi.dwFlags & MOUSEEVENTF_MOVE)
++        {
++            INT x = take_unseen_pixels( &unseen_x ), y = take_unseen_pixels( &unseen_y );
++
++            if ((x || y) && !(flags & SEND_HWMSG_RAWINPUT))
++            {
++                /* they are the cursor's: raw input gets what the mouse moved */
++                own_raw.count = 1;
++                own_raw.data[0].x = move.mi.dx;
++                own_raw.data[0].y = move.mi.dy;
++                raw = &own_raw;
++                flags |= SEND_HWMSG_RAWINPUT;
++            }
++            move.mi.dx += x;
++            move.mi.dy += y;
++        }
++        return accum_mouse_motion( hwnd, flags, move, raw );
+     }
+ 
+     return server_send_hardware_message( hwnd, flags, input, lparam );
+@@ -802,6 +835,52 @@
+     }
+ 
+     return i;
++}
++
++/* Meridian: a raw position for a cursor that is about to be set, which keeps the part of the old one that the program
++ * couldn't see. There is one when its pixels aren't the screen's: in an emulated mode, or with another dpi. A program
++ * that looks around by the cursor puts it back in the middle every frame and lost that part each time: with the mouse
++ * moving slowly the view turned too little or too much, or drifted. The program still finds the cursor exactly where
++ * it puts it. */
++static RECT keep_unseen_motion( RECT rect, INT x, INT y, UINT dpi )
++{
++    RECT pos = {x, y, x, y}, seen, want, kept;
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const desktop_shm_t *desktop_shm;
++    struct ratio scale = {1, 1};
++    INT rest_x, rest_y;
++    UINT monitor_dpi;
++    NTSTATUS status;
++
++    monitor_dpi = monitor_dpi_from_rect( pos, dpi, &scale );
++    if (!dpi) dpi = monitor_dpi;
++    if (!dpi || scale.num == scale.den * dpi) return rect; /* its pixels are the screen's */
++    if (x != (short)x || y != (short)y) return rect; /* it goes to an edge, wherever that is */
++
++    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
++        SetRect( &pos, desktop_shm->cursor.x, desktop_shm->cursor.y, desktop_shm->cursor.x, desktop_shm->cursor.y );
++    if (status) return rect;
++
++    seen = map_rect_raw_to_virt( pos, dpi );
++    want = map_rect_raw_to_virt( pos, dpi * PIXEL_PARTS );
++    OffsetRect( &want, (x - seen.left) * PIXEL_PARTS, (y - seen.top) * PIXEL_PARTS );
++
++    kept = map_rect_virt_to_raw( want, dpi * PIXEL_PARTS );
++    seen = map_rect_raw_to_virt( kept, dpi );
++    if (seen.left != x || seen.top != y) kept = rect;
++
++    pos = map_rect_raw_to_virt( kept, dpi * PIXEL_PARTS );
++    rest_x = muldiv( want.left - pos.left, scale.num, scale.den * dpi );
++    rest_y = muldiv( want.top - pos.top, scale.num, scale.den * dpi );
++    if (rest_x || rest_y)
++    {
++        /* a whole pixel from before is only still there if the moves come from another process: it's gone */
++        take_unseen_pixels( &unseen_x );
++        take_unseen_pixels( &unseen_y );
++        InterlockedExchangeAdd( &unseen_x, rest_x );
++        InterlockedExchangeAdd( &unseen_y, rest_y );
++    }
++    return kept;
+ }
+ 
+ /***********************************************************************
+@@ -814,6 +893,7 @@
+     INT prev_x, prev_y, new_x, new_y;
+ 
+     rect = map_rect_virt_to_raw( rect, get_thread_dpi() );
++    rect = keep_unseen_motion( rect, x, y, get_thread_dpi() );
+     SERVER_START_REQ( set_cursor )
+     {
+         req->flags = SET_CURSOR_POS;

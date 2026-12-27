@@ -1,0 +1,199 @@
+Come back from calls in C# code without a lookup.
+
+FEX keeps a stack of where its calls come back to, so that a return can jump
+straight there, where the processor expects it. It only knows the place when
+the code after the call is translated together with the call, and for code that
+a Mono runtime wrote it never is: the runtime changes every call once after
+the method it calls is compiled, which would translate the rest of the caller
+again each time. So in a Unity game every return from a call made by C# code
+looked its target up, then jumped where the processor didn't expect it.
+Worse, such a call was linked with a plain branch, not a branch with link (a
+known call is told by the instruction that saves its place), so the returns
+of the functions around it were mispredicted as well.
+
+Every call now has a place to come back to: when the code after it isn't
+there, a branch that is linked to it as any jump is, once it's translated, and
+unlinked when it changes. In Mountain the arrivals after a return took 21% of
+the main thread and now take 1%: 204 frames a second became 230 (Dec 16 2026).
+Two calls and their returns took 13 ns and take 3.6, 5.9 under Rosetta.
+
+test/returns.c changes, replaces, frees and skips the code after a call while
+the call is away.
+
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -43,6 +43,17 @@
+   ret();
+ }
+ 
++// What follows a call: the place its return comes back to, as the call-ret stack has it. The return block goes here when
++// it's part of this function. When it isn't, as after every call in code that Mono made, this is a linked branch to it:
++// the host's return predictor is right either way, and no return has to look its target up.
++void Arm64JITCore::EmitCallReturn(const IR::IROp_ExitFunction* Op) {
++  if (Op->CallReturnBlock.IsInvalid()) {
++    EmitLinkedBranch(Op->CallReturnRIP, false);
++  } else {
++    PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++  }
++}
++
+ DEF_OP(ExitFunction) {
+   auto Op = IROp->C<IR::IROp_ExitFunction>();
+ 
+@@ -107,7 +118,9 @@
+       // This code will be backpatched by Arm64JITCore_ExitFunctionLink, below is an enumeration of all the possible cases.
+       // Jump thunks are emitted in JIT.cpp after compilation of the entire multiblock.
+       //
+-      // Call with known return block - unlinked
++      // A call is followed by its return block, or by a jump to it.
++      //
++      // Call - unlinked
+       //    00: adr TMP1, 0xC
+       //    04: stp RetReg, TMP1, [SpReg, -0x10]!
+       //    08: bl JmpThunk00
+@@ -120,12 +133,12 @@
+       //    18: GuestRIP
+       //    20: CallerOffset
+       //
+-      // Call with known return block after backpatching - linked in branch immediate range
++      // Call after backpatching - linked in branch immediate range
+       //    00: adr TMP1, 0xC
+       //    04: stp RetReg, TMP1, [SpReg, -0x10]!
+       //    08: bl HostCode                                        - MODIFIED
+       //
+-      // Call with known return block after backpatching - linked out of range
++      // Call after backpatching - linked out of range
+       //    00: adr TMP1, 0xC
+       //    04: stp RetReg, TMP1, [SpReg, -0x10]!
+       //    08: bl JmpThunk00
+@@ -166,14 +179,8 @@
+       ARMEmitter::ForwardLabel l_BranchHost;
+       ARMEmitter::ForwardLabel l_CallReturn;
+       if (Op->Hint == IR::BranchHint::Call) {
+-        if (!Op->CallReturnBlock.IsInvalid()) {
+-          auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-          (void)adr(TMP1, &l_CallReturn);
+-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+-        } else {
+-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+-        }
++        (void)adr(TMP1, &l_CallReturn);
++        stp<ARMEmitter::IndexType::PRE>(GetReg(Op->CallReturnAddress).X(), TMP1, REG_CALLRET_SP, -0x10);
+       } else if (Op->Hint == IR::BranchHint::CheckTF) {
+         ARMEmitter::ForwardLabel TFUnset;
+         ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+@@ -188,6 +195,9 @@
+ 
+       EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, Op->PatchSiteAddress, Op->PatchSiteSize);
+       (void)Bind(&l_CallReturn);
++      if (Op->Hint == IR::BranchHint::Call) {
++        EmitCallReturn(Op);
++      }
+ #ifdef ARCHITECTURE_arm64ec
+     }
+ #endif
+@@ -215,16 +225,11 @@
+     (void)Bind(&SkipFullLookup);
+     if (Op->Hint == IR::BranchHint::Call) {
+       ARMEmitter::ForwardLabel l_CallReturn;
+-      if (!Op->CallReturnBlock.IsInvalid()) {
+-        auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-        (void)adr(TMP1, &l_CallReturn);
+-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+-      } else {
+-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+-      }
++      (void)adr(TMP1, &l_CallReturn);
++      stp<ARMEmitter::IndexType::PRE>(GetReg(Op->CallReturnAddress).X(), TMP1, REG_CALLRET_SP, -0x10);
+       blr(TMP2);
+       (void)Bind(&l_CallReturn);
++      EmitCallReturn(Op);
+     } else if (Op->Hint == IR::BranchHint::Return) {
+       ret(TMP2);
+     } else {
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -362,6 +362,8 @@
+     uint32_t Begin;
+     uint32_t End;
+   };
++
++  void EmitCallReturn(const IR::IROp_ExitFunction* Op);
+ 
+   void EmitLinkedBranch(uint64_t GuestRIP, bool Call, uint64_t PatchSiteAddress = 0, uint8_t PatchSiteSize = 0) {
+     PendingJumpThunks.push_back({GetCursorAddress<uint64_t>(), GuestRIP, {}, PatchSiteAddress, PatchSiteSize});
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -512,7 +512,7 @@
+         return CallReturnJumpTarget->second.BlockEntry;
+       }
+       return InvalidNode;
+-    }());
++    }(), NextRIP);
+   } else {
+     NeedsBlockEnd = true;
+   }
+@@ -536,7 +536,7 @@
+       return CallReturnJumpTarget->second.BlockEntry;
+     }
+     return InvalidNode;
+-  }());
++  }(), NextRIP);
+ }
+ 
+ std::optional<CondClass> OpDispatchBuilder::DecodeNZCVCondition(uint8_t OP) {
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -204,10 +204,10 @@
+     FlushRegisterCache();
+     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
+   }
+-  IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
++  IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock, uint64_t CallReturnRIP,
+                                          uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
+     FlushRegisterCache();
+-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
++    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, CallReturnRIP, PatchSiteAddress, PatchSiteSize);
+   }
+   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
+     FlushRegisterCache();
+@@ -1654,18 +1654,20 @@
+     return _GetRelocatedPC(Op, Offset, false);
+   }
+ 
+-  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock) {
++  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
++                       uint64_t CallReturnRIP) {
+     uint64_t PatchOffset = 0;
+     uint64_t PatchSize = 0;
+     if (Op->Src[0].IsLiteralPatchable() && Offset && Offset == (int64_t)Op->Src[0].Literal()) {
+       PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+       PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
+     }
+-    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
++    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, CallReturnRIP, PatchOffset,
++                 PatchSize);
+   }
+ 
+   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {
+-    ExitRelocatedPC(Op, Offset, BranchHint::None, InvalidNode, InvalidNode);
++    ExitRelocatedPC(Op, Offset, BranchHint::None, InvalidNode, InvalidNode, 0);
+   }
+ 
+   [[nodiscard]]
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -313,8 +313,9 @@
+         "HasSideEffects": true,
+         "RAOverride": "2"
+       },
+-      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}": {
+-        "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching"
++      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$CallReturnRIP{0}, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}": {
++        "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching",
++                 "CallReturnRIP is where a call comes back to, CallReturnBlock its block when that is part of this function"
+                 ],
+         "Inline": ["Any"],
+         "HasSideEffects": true,

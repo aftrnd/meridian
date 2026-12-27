@@ -1,0 +1,152 @@
+winemac.drv: A hidden cursor has an empty picture.
+
+A full-screen game's frames go to the display as soon as the GPU has finished
+them, at the game's own pace, when it doesn't wait for the display (VSync off).
+While mouse events move a cursor that was hidden with -[NSCursor hide], about
+as often as the display refreshes or more often, macOS 27.2 holds them instead:
+each frame waits for the next refresh and is shown one refresh after that (32
+ms after its GPU work instead of 1.2), no more than 60 a second, and each
+change between the two is a gap of 35 to 50 ms. So a game was uneven whenever
+its player moved the mouse: 86 to 96% of the frames held at 125 moves a second,
+with raw input or without, with Game Mode or without (Dec 21 2026).
+
+A cursor that is shown and has an empty picture never does that: every frame
+goes straight to the display, at 125 and at 1000 moves a second. So that is
+what a cursor the program hides is now.
+
+macOS can put another cursor in its place without telling the app, so while the
+mouse moves it is set again every quarter of a second, and when the app becomes
+the active one again. That takes the place of the hiding again that came with
+"A hidden cursor stays hidden" (0016).
+
+--- a/dlls/winemac.drv/cocoa_app.h	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/cocoa_app.h	2026-12-21 04:52:18
+@@ -82,7 +82,7 @@
+     NSTimer*    cursorTimer;
+     NSCursor*   cursor;
+     BOOL        cursorIsCurrent;
+-    BOOL        cursorHidden;
++    NSTimeInterval lastCursorSetTime;
+     BOOL        clientWantsCursorHidden;
+ 
+     NSTimeInterval lastSetCursorPositionTime;
+--- a/dlls/winemac.drv/cocoa_app.m	2026-12-20 23:40:00
++++ b/dlls/winemac.drv/cocoa_app.m	2026-12-21 04:52:18
+@@ -924,58 +924,44 @@
+         return ([originalDisplayModes count] > 0 || displaysCapturedForFullscreen);
+     }
+ 
+-    /* Alloy: when the cursor was last hidden again (see updateCursor:). */
+-    static NSTimeInterval lastCursorRehide;
++    /* Meridian: a cursor the program hides has an empty picture, and isn't hidden with -[NSCursor hide]. While the
++       mouse moves a hidden cursor, macOS holds a full-screen window's frames: each one waits for the display's next
++       refresh and is shown one refresh after that, where it goes straight to the display otherwise, and each change
++       between the two is an uneven moment (Dec 21 2026). */
++    - (NSCursor*) emptyCursor
++    {
++        static NSCursor* emptyCursor;
++
++        if (!emptyCursor)
++        {
++            NSImage* image = [NSImage imageWithSize:NSMakeSize(16, 16)
++                                            flipped:NO
++                                     drawingHandler:^BOOL(NSRect rect){ return YES; }];
++            emptyCursor = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
++        }
+ 
++        return emptyCursor;
++    }
++
+     - (void) updateCursor:(BOOL)force
+     {
+         if (force || lastTargetWindow)
+         {
+-            /* Alloy: macOS shows a hidden cursor again by itself (the menu bar or Dock sliding in, notifications,
+-               app switching, screenshots) without telling the app, so cursorHidden can be TRUE while the cursor is
+-               on screen, and it stayed there until the game changed its cursor. Hide it again now and then; the
+-               hide count stays at one. */
+-            if (clientWantsCursorHidden && cursorHidden)
+-            {
+-                NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+-                if (now - lastCursorRehide > 0.25)
+-                {
+-                    [NSCursor unhide];
+-                    [NSCursor hide];
+-                    lastCursorRehide = now;
+-                }
+-            }
++            NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+ 
+-            if (clientWantsCursorHidden && !cursorHidden)
+-            {
+-                [NSCursor hide];
+-                cursorHidden = TRUE;
+-            }
+-
+-            if (!cursorIsCurrent)
++            /* macOS can put another cursor in the empty one's place without telling the app (the menu bar or the Dock
++               sliding in, a notification, a screenshot), so that one is set again now and then as the mouse moves. */
++            if (!cursorIsCurrent || (clientWantsCursorHidden && now - lastCursorSetTime > 0.25))
+             {
+-                [cursor set];
++                [(clientWantsCursorHidden ? [self emptyCursor] : cursor) set];
+                 cursorIsCurrent = TRUE;
++                lastCursorSetTime = now;
+             }
+-
+-            if (!clientWantsCursorHidden && cursorHidden)
+-            {
+-                [NSCursor unhide];
+-                cursorHidden = FALSE;
+-            }
+         }
+-        else
++        else if (cursorIsCurrent)
+         {
+-            if (cursorIsCurrent)
+-            {
+-                [[NSCursor arrowCursor] set];
+-                cursorIsCurrent = FALSE;
+-            }
+-            if (cursorHidden)
+-            {
+-                [NSCursor unhide];
+-                cursorHidden = FALSE;
+-            }
++            [[NSCursor arrowCursor] set];
++            cursorIsCurrent = FALSE;
+         }
+     }
+ 
+@@ -984,6 +970,7 @@
+         if (!clientWantsCursorHidden)
+         {
+             clientWantsCursorHidden = TRUE;
++            cursorIsCurrent = FALSE;
+             [self updateCursor:TRUE];
+         }
+     }
+@@ -993,7 +980,11 @@
+         if (clientWantsCursorHidden)
+         {
+             clientWantsCursorHidden = FALSE;
+-            [self updateCursor:FALSE];
++            cursorIsCurrent = FALSE;
++            if (lastTargetWindow)
++                [self updateCursor:FALSE];
++            else
++                [[NSCursor arrowCursor] set];  /* hideCursor gave it the empty picture there too */
+         }
+     }
+ 
+@@ -2282,6 +2273,10 @@
+         // movement deltas are invalidated.  Make sure the next mouse move event
+         // starts over from an absolute baseline.
+         forceNextMouseMoveAbsolute = TRUE;
++
++        /* Meridian: the other app's cursor is still there. */
++        cursorIsCurrent = FALSE;
++        [self updateCursor:FALSE];
+     }
+ 
+     - (void)applicationDidResignActive:(NSNotification *)notification

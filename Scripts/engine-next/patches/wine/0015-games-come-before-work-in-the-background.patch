@@ -1,0 +1,100 @@
+server: The threads of a game come before work in the background.
+
+Wine gives a thread of normal Windows priority macOS's default, 31, and that
+is what any program working in the background has. With every core busy a
+game waited for its turn like the rest: one fell from 204 to 104 frames a
+second, another showed every hundredth frame 59 ms late. Game Mode made no
+difference to that. The threads of the app in front of a Mac user run at 47.
+
+So a game's normal priority is 47 as well, and its other threads keep their
+distance from it. A game is a program installed in a Steam library, as it is
+for the loader (0008); Steam, its helpers and Wine's own programs stay where
+they were. With the same work behind them the two games now make 161 and 125
+frames a second, the slowest hundredth 8 and 10 ms (Dec 16 2026).
+
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -485,6 +485,7 @@
+         process->image = NULL;
+         if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
+             process->imagelen = name.len;
++        set_process_is_game( process );
+         process->image_info = view->image;
+         process->image_info.base = view->base;
+         list_add_head( &process->views, &view->entry );
+--- a/server/process.c
++++ b/server/process.c
+@@ -624,6 +624,7 @@
+     process->debug_children  = 1;
+     process->is_terminating  = 0;
+     process->imagelen        = 0;
++    process->is_game         = 0;
+     process->image           = NULL;
+     process->job             = NULL;
+     process->console         = NULL;
+--- a/server/process.h
++++ b/server/process.h
+@@ -66,6 +66,7 @@
+     unsigned int         is_system:1;     /* is it a system process? */
+     unsigned int         debug_children:1;/* also debug all child processes */
+     unsigned int         is_terminating:1;/* is process terminating? */
++    unsigned int         is_game:1;       /* is the program installed in a Steam library? */
+     data_size_t          imagelen;        /* length of image path in bytes */
+     WCHAR               *image;           /* main exe image full path */
+     struct job          *job;             /* job object associated with this process */
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -232,6 +232,11 @@
+     }
+ }
+ 
++/* A thread of normal priority gets macOS's default, 31, which is also what any program working in the background has. With
++ * every core busy a game then waits for its turn like the rest. The threads of the app a Mac user is looking at run at 47,
++ * so that is where a game's normal priority goes, and the others by as much. */
++#define GAME_IMPORTANCE (47 - 31)
++
+ static int get_mach_importance( int effective_priority )
+ {
+     int min = -31, max = 32, range = max - min;
+@@ -255,6 +260,8 @@
+     /* effective priority 15 is for time-critical threads, so not compute-bound */
+     thread_extended_policy.timeshare = effective_priority > 14 ? 0 : 1;
+     thread_precedence_policy.importance = get_mach_importance( effective_priority );
++    if (thread->process->is_game)
++        thread_precedence_policy.importance = min( thread_precedence_policy.importance + GAME_IMPORTANCE, 32 );
+     /* adapted from the QoS table at xnu/osfmk/kern/thread_policy.c */
+     switch (thread->base_priority)
+     {
+@@ -804,6 +811,22 @@
+     return STATUS_SUCCESS;
+ }
+ 
++/* The main program is known. A game is a program installed in a Steam library, as for the loader it is started with. The
++ * threads it has already get a game's priority now. */
++void set_process_is_game( struct process *process )
++{
++    static const WCHAR libraryW[] = {'\\','s','t','e','a','m','a','p','p','s','\\','c','o','m','m','o','n','\\'};
++    data_size_t i, len = process->imagelen / sizeof(WCHAR);
++    struct thread *thread;
++
++    process->is_game = 0;
++    for (i = 0; i + ARRAY_SIZE(libraryW) <= len && !process->is_game; i++)
++        if (!memicmp_strW( process->image + i, libraryW, sizeof(libraryW) )) process->is_game = 1;
++    if (!process->is_game) return;
++    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
++        if (thread->state == RUNNING && thread->unix_tid != -1) apply_thread_priority( thread );
++}
++
+ #define THREAD_PRIORITY_REALTIME_HIGHEST 6
+ #define THREAD_PRIORITY_REALTIME_LOWEST -7
+ 
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -143,6 +143,7 @@
+ extern struct token *thread_get_impersonation_token( struct thread *thread );
+ extern int get_effective_thread_priority( struct thread *thread );
+ extern unsigned int set_thread_priority( struct thread *thread, int priority );
++extern void set_process_is_game( struct process *process );
+ extern unsigned int set_thread_base_priority( struct thread *thread, int base_priority );
+ extern void set_thread_disable_boost( struct thread *thread, int disable_boost );
+ extern int set_thread_affinity( struct thread *thread, affinity_t affinity );

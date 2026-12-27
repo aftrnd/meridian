@@ -1,0 +1,23 @@
+kk: Leave restart out of a draw without indices.
+
+primitiveRestartEnable applies to indexed draws only. kk_draw took it for every
+draw, and the unroll of a draw without indices (a triangle fan) then compared
+the vertex numbers with the restart value of whatever index type was bound
+last, or with 0 when none ever was: the fan lost its first vertex. Seen with
+Direct3D 9 fans once DXVK said "restart on" for them (DXVK patch 0002):
+run-strips.sh, "fans", a wrong picture before and the right one after.
+
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2461,7 +2461,10 @@
+ 
+    kk_flush_gfx_state(cmd);
+ 
+-   data->restart = dyn->ia.primitive_restart_enable;
++   /* Restart is a matter of indexed draws alone. A draw without indices that is
++    * unrolled (a fan) would otherwise have its vertex numbers compared with the
++    * restart value, and lose the vertex that happens to have it. */
++   data->restart = dyn->ia.primitive_restart_enable && data->indexed;
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;

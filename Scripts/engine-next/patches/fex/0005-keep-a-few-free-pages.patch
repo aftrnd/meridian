@@ -1,0 +1,29 @@
+rpmalloc: Keep a few free pages for the next allocation.
+
+rpmalloc gives a page back to the system when it is empty, and by default
+keeps a few for the next time. FEX's copy keeps none ("Aggressive Config"),
+which costs little on Linux. In Wine both giving back and taking again go
+through the memory manager's one lock and the kernel, and compiling a block
+empties and refills a 64 KB page every time: 10,069 decommits and 10,059
+commits for 20,000 blocks (Dec 15 2026, WINEDEBUG=+virtual on
+test/newcode.c). Threads that compile at the same time spent most of their
+time waiting for that lock.
+
+So the default is back for the smallest pages: at most 16 of 64 KB for a
+thread, 4 after a clean-up. The larger kinds go back at once, as before.
+
+--- a/External/rpmalloc/rpmalloc/rpmalloc.c
++++ b/External/rpmalloc/rpmalloc/rpmalloc.c
+@@ -589,10 +589,10 @@
+     LCLASS(262144), LCLASS(327680), LCLASS(393216), LCLASS(458752), LCLASS(524288)};
+ 
+ //! Threshold number of pages for when free pages are decommitted
+-static uint32_t global_page_free_overflow[4] = {0, 0, 0, 0};
++static uint32_t global_page_free_overflow[4] = {16, 0, 0, 0};
+ 
+ //! Number of pages to retain when free page threshold overflows
+-static uint32_t global_page_free_retain[4] = {0, 0, 0, 0};
++static uint32_t global_page_free_retain[4] = {4, 0, 0, 0};
+ 
+ //! OS huge page support
+ static int os_huge_pages;

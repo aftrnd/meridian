@@ -1,0 +1,179 @@
+dxmt: A draw that has no pipeline is left out, and only that draw.
+
+Metal can refuse a pipeline (a pixel shader that reads a clip distance nothing
+writes, say). DXMT then sent no pipeline at all, so the draw went out with the one
+before it: the wrong shaders, over what was there. Where it was the first draw of
+a pass there was none before it, and Metal dropped the whole pass with all its
+other draws.
+
+The pipeline is now set also when there is none, and the Mac side leaves out draws
+and dispatches until the next one that exists: one check in each of its two command
+loops. A tile barrier puts "none" back the same way after its own pipeline.
+
+And a draw with no vertex shader set crashed the program (its facts were read from
+no shader). Windows draws nothing; so does this.
+
+Test: run-loose.sh refused.
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4747,8 +4747,6 @@
+       WaitForPipeline(enc, pso, &GraphicsPipeline);
+       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
+       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
+-      if (!GraphicsPipeline.PipelineState)
+-        return;
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
+@@ -4793,8 +4791,6 @@
+       render_encoder->use_geometry = 1;
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       WaitForPipeline(enc, pso, &GraphicsPipeline);
+-      if (!GraphicsPipeline.PipelineState)
+-        return;
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
+@@ -4824,6 +4820,8 @@
+   template <bool IndexedDraw>
+   DrawCallStatus
+   FinalizeCurrentRenderPipeline() {
++    if (!state_.ShaderStages[PipelineStage::Vertex].Shader)
++      return DrawCallStatus::Invalid;
+     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
+       return FinalizeTessellationRenderPipeline<IndexedDraw>();
+     }
+@@ -4849,8 +4847,6 @@
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       WaitForPipeline(enc, pso, &GraphicsPipeline);
+-      if (!GraphicsPipeline.PipelineState)
+-        return;
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
+@@ -5015,8 +5011,6 @@
+                ArgumentEncodingContext &enc) {
+       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
+       WaitForPipeline(enc, pso, &ComputePipeline);
+-      if (!ComputePipeline.PipelineState)
+-        return;
+       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
+       cmd.type = WMTComputeCommandSetPSO;
+       cmd.pso = ComputePipeline.PipelineState;
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -406,11 +406,9 @@
+     cmd_dispatch.width = kBarrierTileSize;
+     cmd_dispatch.height = kBarrierTileSize;
+ 
+-    if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
+-      auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
+-      cmd_recover.type = WMTRenderCommandSetPSO;
+-      cmd_recover.pso = pso_recover;
+-    }
++    auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
++    cmd_recover.type = WMTRenderCommandSetPSO;
++    cmd_recover.pso = ctx_.currentRenderEncoder()->last_pso;
+   }
+ }
+ 
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -822,6 +822,12 @@
+   return STATUS_SUCCESS;
+ }
+ 
++static bool
++is_dispatch(enum WMTComputeCommandType type) {
++  return type == WMTComputeCommandDispatch || type == WMTComputeCommandDispatchThreads ||
++         type == WMTComputeCommandDispatchIndirect;
++}
++
+ static NTSTATUS
+ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+@@ -829,7 +835,10 @@
+   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
+   FRAME_LOG(frame_log_compute_commands(encoder, next));
+   MTLSize threadgroup_size = {0, 0, 0};
+-  while (next) {
++  bool no_pipeline = false;
++  for (; next; next = next->next.ptr) {
++    if (no_pipeline && is_dispatch(next->type))
++      continue;
+     switch ((enum WMTComputeCommandType)next->type) {
+     default:
+       assert(!next->type && "unhandled compute command type");
+@@ -855,6 +864,9 @@
+     }
+     case WMTComputeCommandSetPSO: {
+       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
++      no_pipeline = !body->pso;
++      if (no_pipeline)
++        break;
+       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+       threadgroup_size.width = body->threadgroup_size.width;
+       threadgroup_size.height = body->threadgroup_size.height;
+@@ -908,19 +920,28 @@
+       break;
+     }
+     }
+-
+-    next = next->next.ptr;
+   }
+   return STATUS_SUCCESS;
+ }
+ 
++static bool
++is_draw(enum WMTRenderCommandType type) {
++  return (type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
++         (type >= WMTRenderCommandDXMTGeometryDraw && type <= WMTRenderCommandDXMTGeometryDrawIndexedIndirect) ||
++         (type >= WMTRenderCommandDXMTTessellationMeshDraw &&
++          type <= WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect);
++}
++
+ static NTSTATUS
+ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+   const struct wmtcmd_base *next = params->cmd_head.ptr;
+   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+   FRAME_LOG(frame_log_render_commands(encoder, next));
+-  while (next) {
++  bool no_pipeline = false;
++  for (; next; next = next->next.ptr) {
++    if (no_pipeline && is_draw(next->type))
++      continue;
+     switch ((enum WMTRenderCommandType)next->type) {
+     default:
+       assert(!next->type && "unhandled render command type");
+@@ -1005,6 +1026,9 @@
+     }
+     case WMTRenderCommandSetPSO: {
+       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
++      no_pipeline = !body->pso;
++      if (no_pipeline)
++        break;
+       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+       break;
+     }
+@@ -1268,7 +1292,6 @@
+       break;
+     }
+     }
+-    next = next->next.ptr;
+   }
+   return STATUS_SUCCESS;
+ }
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1323,7 +1323,7 @@
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];
+   struct WMTMemoryPointer next;
+-  obj_handle_t pso;
++  obj_handle_t pso; // none: the draws up to the next one are left out
+ };
+ 
+ enum WMTVisibilityResultMode : uint8_t {

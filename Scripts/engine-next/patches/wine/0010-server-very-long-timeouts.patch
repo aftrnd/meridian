@@ -1,0 +1,41 @@
+server: Don't let a very long timeout overflow.
+
+The thread pool of Wine 12 arms its timer with a relative timeout close to
+-MAXLONGLONG when it has nothing to wait for. The server subtracts the time
+since boot from that, which overflows, and compares the result with 0. The
+compiler may assume that a signed overflow doesn't happen, so the timer counted
+as expired the moment it was set: the pool's timer thread woke up, set it
+again, and so on, for as long as the program ran.
+
+Measured with Wine's own ntdll/threadpool test (Dec 15 2026): 99,958 requests
+to set a timer in one run, 106 with this patch. Every program that uses a
+thread pool timer kept its timer thread and the server busy, about two cores.
+
+Wine 11 has no such timeout in its thread pool.
+
+--- a/server/file.h
++++ b/server/file.h
+@@ -141,7 +141,11 @@
+ 
+ static inline abstime_t timeout_to_abstime( timeout_t timeout )
+ {
+-    return timeout > 0 ? timeout : timeout - monotonic_time;
++    static const abstime_t never = -(abstime_t)0x7fffffffffffffff;
++
++    if (timeout > 0) return timeout;
++    /* the thread pool uses relative timeouts so long that the subtraction would overflow */
++    return timeout < never + monotonic_time ? never : timeout - monotonic_time;
+ }
+ 
+ static inline timeout_t abstime_to_timeout( abstime_t abstime )
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -152,7 +152,7 @@
+         timer->signaled = 0;
+         reset_sync( timer->sync );
+     }
+-    timer->when     = (expire <= 0) ? expire - monotonic_time : max( expire, current_time );
++    timer->when     = (expire <= 0) ? timeout_to_abstime( expire ) : max( expire, current_time );
+     timer->period   = period;
+     timer->callback = callback;
+     timer->arg      = arg;

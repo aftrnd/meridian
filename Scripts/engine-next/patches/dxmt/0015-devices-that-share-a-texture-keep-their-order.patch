@@ -1,0 +1,250 @@
+dxmt: Devices that share a texture work in the order of their flushes.
+
+A game that plays a video often has two Direct3D 11 devices: the video's, which
+writes each frame into a shared texture and flushes, and the game's own, which
+draws it. Windows hands what the two submit to the GPU in the order of their
+flushes, so the draw sees the frame. Metal has an order only within a command
+queue, and every device here has a queue of its own: the draw could come first
+and show the frame before, half a frame or black. Only textures with a keyed
+mutex were in order.
+
+Now the devices of a program that have made or opened a shared texture know of
+each other. Work that one of them submits notes how far the others had got, and
+when it uses a shared texture the GPU waits for them to get there. The notes are
+taken one at a time and point only to what was submitted earlier, so no two
+devices wait for each other. A device that was told to wait for a fence, which
+may be signalled later, is waited for no more: its program sees to the order
+itself. Work without a shared texture waits for nothing.
+
+A write that takes the GPU 4 ms, flushed and at once read on the other device;
+and a copy that is still to be made when the other device writes again (Dec 22
+2026, 100 of each, a 64-bit and a 32-bit program):
+
+                               right before    right now
+  read after the write            7 and 2     100 and 100
+  copied before the next write    1 and 0     100 and 100
+
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -626,6 +626,7 @@
+     auto fence = static_cast<MTLD3D11Fence *>(pFence);
+ 
+     Flush();
++    cmd_queue.NextChunkWaitsForFence();
+     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
+       enc.waitEvent(std::move(event), Value);
+     });
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -452,6 +452,7 @@
+ 
+     initialize(std::move(allocation));
+     initializer.wait(initializer.flushToWait());
++    pDevice->GetDXMTDevice().queue().ShareTextures();
+     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
+                                    create.hGlobalShare, std::move(keyed_mutex), pDevice))
+@@ -521,6 +522,7 @@
+   if (!allocation)
+     return E_FAIL;
+   texture->rename(std::move(allocation));
++  pDevice->GetDXMTDevice().queue().ShareTextures();
+ 
+   Rc<KeyedMutex> keyed_mutex;
+   if (hSharedKeyedMutex & 0xc0000000)
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -26,6 +26,7 @@
+ #include "util_win32_compat.h"
+ #include <atomic>
+ #include <mutex>
++#include <vector>
+ 
+ #define ASYNC_ENCODING 1
+ 
+@@ -84,8 +85,35 @@
+   }
+ }
+ 
++// The devices that have shared textures. A chunk waits only for chunks that were
++// submitted before it, in the order they came here, so no two wait for each other.
++static dxmt::mutex sharing_mutex;
++static std::vector<CommandQueue *> sharing_queues;
++
++void
++CommandQueue::ShareTextures() {
++  std::lock_guard<dxmt::mutex> lock(sharing_mutex);
++  if (!shares_textures_.exchange(true))
++    sharing_queues.push_back(this);
++}
++
++void
++CommandQueue::NoteOtherDevices(CommandChunk &chunk) {
++  std::lock_guard<dxmt::mutex> lock(sharing_mutex);
++  for (auto other : sharing_queues) {
++    if (other != this && other->submitted_event_id_ > other->event.signaledValue())
++      chunk.submitted_before.push_back({other->event, other->submitted_event_id_});
++  }
++  if (!waits_for_fences_)
++    submitted_event_id_ = chunk.chunk_event_id;
++}
++
+ CommandQueue::~CommandQueue() {
+   TRACE("Destructing command queue");
++  if (shares_textures_.load()) {
++    std::lock_guard<dxmt::mutex> lock(sharing_mutex);
++    std::erase(sharing_queues, this);
++  }
+   stopped.store(true);
+   ready_for_encode++;
+   ready_for_encode.notify_one();
+@@ -108,6 +136,8 @@
+   auto &chunk = chunks[chunk_id % kCommandChunkCount];
+   chunk.chunk_id = chunk_id;
+   chunk.chunk_event_id = GetNextEventSeqId();
++  if (unlikely(shares_textures_.load(std::memory_order_relaxed)))
++    NoteOtherDevices(chunk);
+   chunk.frame_ = frame_count;
+   chunk.resource_initializer_event_id = initializer.flushToWait();
+   auto& statistics = CurrentFrameStatistics();
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -39,6 +39,7 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <span>
++#include <vector>
+ 
+ namespace dxmt {
+ 
+@@ -97,6 +98,12 @@
+ 
+ class CommandQueue;
+ 
++// All that another device of the program had submitted by a certain moment.
++struct SubmittedWork {
++  WMT::Reference<WMT::SharedEvent> event;
++  uint64_t value;
++};
++
+ class CommandChunk {
+ public:
+   CommandChunk(const CommandChunk &) = delete; // delete copy constructor
+@@ -119,6 +126,10 @@
+     auto& statistics = enc.currentFrameStatistics();
+     auto t0 = clock::now();
+     list_enc.execute(enc);
++    if (unlikely(enc.usedSharedTexture())) {
++      for (auto &work : submitted_before)
++        cmdbuf.encodeWaitForEvent(work.event, work.value);
++    }
+     attached_cmdbuf = cmdbuf;
+     auto t1 = clock::now();
+     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
+@@ -133,6 +144,7 @@
+   uint64_t signal_frame_latency_fence_;
+   QueryReadbacks readback;
+   uint64_t resource_initializer_event_id;
++  std::vector<SubmittedWork> submitted_before; // by the other devices with shared textures
+ 
+ private:
+   CommandQueue *queue;
+@@ -152,6 +164,7 @@
+     readback = {};
+     list_enc.reset();
+     ref_tracker.clear();
++    submitted_before.clear();
+     attached_cmdbuf = nullptr;
+   }
+ };
+@@ -165,6 +178,8 @@
+ 
+   uint32_t WaitForFinishThread();
+ 
++  void NoteOtherDevices(CommandChunk &chunk);
++
+   void LogPresent();
+   void LogEncodedFrame(uint64_t frame);
+ 
+@@ -175,6 +190,10 @@
+   CpuFence frame_latency_fence_;
+   std::atomic_bool stopped;
+ 
++  std::atomic_bool shares_textures_ = false;
++  bool waits_for_fences_ = false;
++  uint64_t submitted_event_id_ = 0; // of the last chunk another device may wait for
++
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+   uint64_t encoder_seq = 1;
+   uint64_t frame_count = 0;
+@@ -261,6 +280,24 @@
+ 
+   */
+   void CommitCurrentChunk();
++
++  /**
++  This device has a texture that another one of the program may use too. Windows
++  hands what the devices submit to the GPU in the order of their flushes. Metal
++  has an order only within a queue, and each device has a queue of its own. So
++  from here on a chunk that uses a shared texture waits for all that the other
++  devices with shared textures had submitted before it.
++  */
++  void ShareTextures();
++
++  /**
++  The next chunk waits for a fence. What signals it may be submitted later, by a
++  device that then must not wait for that chunk. The program sees to the order
++  itself, so nobody waits for this device's chunks any more.
++  */
++  void NextChunkWaitsForFence() {
++    waits_for_fences_ = true;
++  }
+ 
+   uint64_t CurrentFrameSeq() {
+     return frame_count + 1;
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -865,6 +865,7 @@
+   cpu_buffer_offset_ = 0;
+   seq_id_ = seq_id;
+   frame_id_ = frame_id;
++  used_shared_texture_ = false;
+ }
+ 
+ constexpr unsigned kEncoderOptimizerThreshold = 64;
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -370,6 +370,7 @@
+   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
+     auto allocation = texture->current();
+     retainAllocation(allocation);
++    used_shared_texture_ |= allocation->flags().test(TextureAllocationFlag::Shared);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+         track<stage>(allocation->fenceTrackers[0], flags);
+@@ -387,6 +388,7 @@
+     assert(viewId);
+     auto allocation = texture->current();
+     retainAllocation(allocation);
++    used_shared_texture_ |= allocation->flags().test(TextureAllocationFlag::Shared);
+     auto &view = texture->view(viewId, allocation);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+@@ -775,6 +777,9 @@
+ 
+   uint64_t currentFrameId() {return frame_id_;}
+ 
++  // Whether the chunk that is being encoded uses a texture that another device may use too.
++  bool usedSharedTexture() {return used_shared_texture_;}
++
+   CommandQueue& queue() { return queue_;}
+ 
+   void
+@@ -913,6 +918,7 @@
+ 
+   uint64_t seq_id_;
+   uint64_t frame_id_;
++  bool used_shared_texture_ = false;
+ 
+   struct chunk {
+     void *ptr;

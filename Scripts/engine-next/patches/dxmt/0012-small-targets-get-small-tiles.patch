@@ -1,0 +1,89 @@
+dxmt: Small targets get small tiles, so that all of the GPU works on them.
+
+Apple's GPUs share a pass among their cores by its tiles, two neighbours to a
+core. Metal takes tiles of 32x32 pixels whatever the target is (32x16 with 4
+samples), and the few that a small target has go to a few of the cores while the
+others stand idle. What a full-screen pass gets of an M5 Ultra with 64 cores, if
+every pixel of it costs the same (Dec 20 2026):
+
+                              32x32    16x16
+  128x128                      11%      22%
+  214x120, 96 layers           13%      50%
+  256x256                      24%      88%
+  320x180                      21%      77%
+  427x240, 96 layers           50%      99%
+  512x512                      97%      93%
+  1280x720                     88%      97%
+  2560x1440                    98%     100%
+
+Unreal has such passes, and they are heavy. Its volumetric fog adds every light
+into a volume of 214x120 by 96 layers. For distance field shadows it lists the
+objects of each of 256x256 places: in Far Far West's saloon all of them fell on
+14 tiles, and 49,856 pixels took 0.8 ms. Together that was 3.6 of 17.4 ms a
+frame there.
+
+Now a target of up to 512x512 pixels in all gets tiles of 16x16, the smallest
+there are. Milliseconds for one pass, the middle of seven runs:
+
+                                        32x32    16x16
+  object list, 256x256, no target       0.336    0.080
+  fog, 214x120x96, 36 lights            4.17     1.06
+  fog, 427x240x96, 36 lights            4.13     2.07
+  full screen, heavy shader, 320x180    0.052    0.021
+  full screen, light shader, 320x180    0.013    0.013
+  dense triangles, colour, 320x180      0.049    0.054
+  dense triangles, colour, 2560x1440    0.365    0.557
+  dense triangles, depth, 2560x1440     0.260    0.535
+
+The last two are why large targets keep Metal's choice, and why depth alone
+does: with smaller tiles each triangle is sorted into more of them.
+
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1125,7 +1125,26 @@
+   info.depth.clear_depth = 1.0f;
+ };
+ 
++// The GPU's cores share a pass by its tiles, two neighbours to a core. Metal
++// always takes tiles of 32x32 pixels, and the few of a small target go to a few
++// of the cores: a full-screen pass at 256x256 gets a quarter of an M5 Ultra, and
++// nine tenths of it with tiles of 16x16. Call this once the attachments and the
++// size are in. Depth alone stays as it is: it shades nothing, and smaller tiles
++// only sort its triangles more finely.
+ inline void
++ChooseTileSize(WMTRenderPassInfo &info) {
++  constexpr uint64_t kSmallTargetPixels = 512 * 512;
++
++  bool shades = !info.depth.texture && !info.stencil.texture;
++  for (auto &color : info.colors)
++    shades |= color.texture != 0;
++
++  uint64_t pixels = uint64_t(info.render_target_width) * info.render_target_height;
++  if (shades && pixels && pixels <= kSmallTargetPixels)
++    info.tile_width = info.tile_height = 16;
++};
++
++inline void
+ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+   for (unsigned i = 0; i < 8; i++) {
+     info.colors[i].pixel_format = WMTPixelFormatInvalid;
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -312,6 +312,7 @@
+             render_pass_info.render_target_array_length = data->render_target_array_length;
+             render_pass_info.render_target_width = data->render_target_width;
+             render_pass_info.render_target_height = data->render_target_height;
++            WMT::ChooseTileSize(render_pass_info);
+             if (data->use_visibility_result)
+               render_pass_info.visibility_buffer = visibility_buffer;
+           }
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -956,6 +956,7 @@
+         render_pass_info.render_target_array_length = data->render_target_array_length;
+         render_pass_info.render_target_width = data->render_target_width;
+         render_pass_info.render_target_height = data->render_target_height;
++        WMT::ChooseTileSize(render_pass_info);
+       }
+       if (data->use_visibility_result) {
+         assert(readbacks.visibility);

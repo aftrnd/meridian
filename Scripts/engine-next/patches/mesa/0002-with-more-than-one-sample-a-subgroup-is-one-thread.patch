@@ -1,0 +1,144 @@
+kk: With more than one sample, each invocation is a subgroup of its own.
+
+Black squares on lit surfaces in Godot's games (Pattern 81): for every light, a
+pass with four samples and no picture marks the tiles that the light reaches,
+and one invocation of a subgroup writes for all that share a tile. On Apple
+GPUs some threads of such a pass have their writes dropped, and nothing says
+which they are, so whenever one of them was picked the mark was lost.
+
+In fragment shaders of a pass with more than one sample, every invocation now is
+a subgroup of its own and writes for itself. The same cure as for MoltenVK in
+the engine players have. The probe for it (smoke/vksubgroupprobe.c) lost 13,198
+of 69,880 marks and loses none (M5 Ultra, macOS 27.2, Dec 20 2026).
+
+--- a/src/kosmickrisp/compiler/msl_nir_lower_subgroups.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_subgroups.c
+@@ -8,6 +8,7 @@
+ #include "msl_private.h"
+ #include "nir.h"
+ #include "nir_builder.h"
++#include "nir_to_msl.h"
+ 
+ static bool
+ needs_bool_widening(nir_intrinsic_instr *intrin)
+@@ -117,3 +118,98 @@ msl_nir_lower_subgroups(nir_shader *nir)
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_bool_ops,
+             nir_metadata_control_flow, NULL);
+ }
++
++static bool
++lower_subgroup_of_one(nir_builder *b, nir_intrinsic_instr *intrin, void *_unused)
++{
++   const unsigned bits = intrin->def.bit_size;
++   const unsigned comps = intrin->def.num_components;
++   nir_def *res, *bit0;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   switch (intrin->intrinsic) {
++   /* What the only invocation has is what all of them have */
++   case nir_intrinsic_vote_any:
++   case nir_intrinsic_vote_all:
++   case nir_intrinsic_read_invocation:
++   case nir_intrinsic_read_first_invocation:
++   case nir_intrinsic_shuffle:
++   case nir_intrinsic_shuffle_xor:
++   case nir_intrinsic_shuffle_up:
++   case nir_intrinsic_shuffle_down:
++   case nir_intrinsic_rotate:
++   case nir_intrinsic_reduce:
++   case nir_intrinsic_inclusive_scan:
++      res = intrin->src[0].ssa;
++      break;
++   case nir_intrinsic_exclusive_scan: {
++      nir_const_value none =
++         nir_alu_binop_identity(nir_intrinsic_reduction_op(intrin), bits);
++      res = nir_replicate(b, nir_build_imm(b, 1, bits, &none), comps);
++      break;
++   }
++
++   case nir_intrinsic_elect:
++   case nir_intrinsic_vote_feq:
++   case nir_intrinsic_vote_ieq:
++      res = nir_imm_true(b);
++      break;
++
++   case nir_intrinsic_load_subgroup_size:
++      res = nir_imm_int(b, 1);
++      break;
++   case nir_intrinsic_load_subgroup_invocation:
++   case nir_intrinsic_first_invocation:
++   case nir_intrinsic_last_invocation:
++   case nir_intrinsic_ballot_bit_count_exclusive:
++   case nir_intrinsic_ballot_find_lsb:
++   case nir_intrinsic_ballot_find_msb:
++      res = nir_imm_int(b, 0);
++      break;
++
++   /* It is bit 0 of every mask */
++   case nir_intrinsic_ballot:
++      bit0 = nir_b2iN(b, intrin->src[0].ssa, bits);
++      res = nir_pad_vector_imm_int(b, bit0, 0, comps);
++      break;
++   case nir_intrinsic_load_subgroup_eq_mask:
++   case nir_intrinsic_load_subgroup_ge_mask:
++   case nir_intrinsic_load_subgroup_le_mask:
++      res = nir_pad_vector_imm_int(b, nir_imm_intN_t(b, 1, bits), 0, comps);
++      break;
++   case nir_intrinsic_load_subgroup_gt_mask:
++   case nir_intrinsic_load_subgroup_lt_mask:
++      res = nir_imm_zero(b, comps, bits);
++      break;
++   case nir_intrinsic_inverse_ballot:
++      res = nir_test_mask(b, nir_channel(b, intrin->src[0].ssa, 0), 1);
++      break;
++   case nir_intrinsic_ballot_bit_count_reduce:
++   case nir_intrinsic_ballot_bit_count_inclusive:
++      bit0 = nir_u2u32(b, nir_channel(b, intrin->src[0].ssa, 0));
++      res = nir_iand_imm(b, bit0, 1);
++      break;
++
++   default:
++      return false;
++   }
++
++   nir_def_replace(&intrin->def, res);
++   return true;
++}
++
++/* With more than one sample, Apple GPUs run threads of a fragment function
++ * whose writes to memory never land, and nothing tells them from the others:
++ * simd_is_helper_thread() is false, their sample mask isn't empty, and they are
++ * in the ballot. When the invocation a shader picks to write for its subgroup
++ * is one of them, the write is lost. Godot's light clusters do that, and lit
++ * surfaces get black squares. So here every invocation is a subgroup of its
++ * own, and each writes for itself. Quad operations, which derivatives are made
++ * of, stay as they are.
++ */
++bool
++msl_nir_lower_subgroups_to_one(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, lower_subgroup_of_one,
++                                     nir_metadata_control_flow, NULL);
++}
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -88,6 +88,7 @@ bool msl_nir_fs_io_types(nir_shader *nir);
+ bool msl_nir_vs_io_types(nir_shader *nir);
+ bool msl_nir_fake_guard_for_discards(struct nir_shader *nir);
+ bool msl_nir_lower_sample_shading(nir_shader *nir);
++bool msl_nir_lower_subgroups_to_one(nir_shader *nir);
+ void msl_nir_lower_clip_cull_distance(nir_shader *nir,
+                                       unsigned num_cull_distances);
+ bool msl_nir_lower_instance_id(nir_shader *nir);
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -510,6 +510,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+    nir->info.fs.uses_sample_shading |=
+       state->ms && state->ms->sample_shading_enable;
+ 
++   if (state->ms && state->ms->rasterization_samples > 1)
++      NIR_PASS(_, nir, msl_nir_lower_subgroups_to_one);
++
+    /* Must be lowered before blending */
+    if (state->ms) {
+       NIR_PASS(_, nir, msl_nir_lower_multisample_alpha,

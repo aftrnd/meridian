@@ -1,0 +1,168 @@
+ntdll, winemac: Games run from an app bundle that says it is a game.
+
+macOS gives Game Mode (the game gets the processor and the GPU first) only
+to a process whose executable is the one of an app bundle that says it is a
+game. So a program installed in a Steam library starts from a second bundle,
+"Meridian Game.app", beside wine.app: the same loader with another
+Info.plist (install.sh makes and signs it). Steam, its helpers and Wine's
+own programs stay with wine.app.
+
+Every game runs from the bundle's one executable. A copy of the loader in it
+under the game's own name is killed at its start: the provisioning profile
+that allows the cross-architecture entitlement counts only for the
+executable the bundle's signature names (Dec 15 2026).
+
+The Dock, the menu bar and the app switcher would therefore call every game
+"Wine". The process gets its program's name when its first window opens.
+
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -482,6 +482,38 @@
+     argv[1] = strdup( wineloader );
+     preloader_exec( argv );
+     return STATUS_INVALID_IMAGE_FORMAT;
++}
++
++
++/***********************************************************************
++ *           select_wineloader
++ *
++ * Choose the loader for a new process, in the child that is about to become it.
++ *
++ * macOS gives Game Mode only to a process whose executable is the one of an app
++ * bundle that says it is a game. So a game runs from a second bundle beside
++ * wine.app: the same loader, another Info.plist. Its executable keeps its name,
++ * because macOS lets the cross-architecture entitlement hold only for the
++ * executable that the bundle's signature names. A game is a program installed in
++ * a Steam library; Steam itself and Wine's own programs stay with wine.app.
++ */
++void select_wineloader( const UNICODE_STRING *image )
++{
++#if defined(__APPLE__) && defined(__aarch64__)
++    static const WCHAR libraryW[] = {'\\','s','t','e','a','m','a','p','p','s','\\','c','o','m','m','o','n','\\'};
++    const UINT len = image->Length / sizeof(WCHAR), library_len = ARRAY_SIZE(libraryW);
++    char *path;
++    UINT i;
++
++    if (build_dir) return;
++    for (i = 0; i + library_len <= len; i++)
++    {
++        if (wcsnicmp( image->Buffer + i, libraryW, library_len )) continue;
++        path = build_path( ntdll_dir, "Meridian Game.app/Contents/MacOS/wine" );
++        if (!access( path, X_OK )) wineloader = path;
++        return;
++    }
++#endif
+ }
+ 
+ 
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -479,6 +479,7 @@
+             }
+             argv = build_argv( &params->CommandLine, 2 );
+ 
++            select_wineloader( &params->ImagePathName );
+             exec_wineloader( argv, socketfd, pe_info );
+             _exit(1);
+         }
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -241,6 +241,7 @@
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
+ extern char *get_alternate_wineloader( WORD machine );
++extern void select_wineloader( const UNICODE_STRING *image );
+ extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
+ extern NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
+                               SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -220,6 +220,25 @@
+         }
+         CGDisplayRemoveReconfigurationCallback(DisplayReconfigCallback, NULL);
+         [super dealloc];
++    }
++
++    // Every program runs from the same one or two app bundles, so the Dock, the menu bar and the
++    // app switcher would call them all by the bundle's name. Launch Services takes another
++    // name for a running process, through functions it doesn't publish.
++    static void set_process_name(CFStringRef name)
++    {
++        CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.LaunchServices"));
++        CFTypeRef (*get_asn)(void);
++        OSStatus (*set_item)(int session, CFTypeRef asn, CFStringRef key, CFTypeRef value, CFDictionaryRef *result);
++        CFStringRef *key;
++        CFTypeRef asn;
++
++        if (!name || !bundle) return;
++        get_asn = CFBundleGetFunctionPointerForName(bundle, CFSTR("_LSGetCurrentApplicationASN"));
++        set_item = CFBundleGetFunctionPointerForName(bundle, CFSTR("_LSSetApplicationInformationItem"));
++        key = CFBundleGetDataPointerForName(bundle, CFSTR("_kLSDisplayNameKey"));
++        if (get_asn && set_item && key && (asn = get_asn()))
++            set_item(-2 /* the current session */, asn, *key, name, NULL);
+     }
+ 
+     - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+@@ -232,6 +251,7 @@
+             NSString* title;
+             NSMenuItem* item;
+ 
++            set_process_name(program_name);
+             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+ 
+             if (activateIfTransformed)
+@@ -247,7 +267,7 @@
+ 
+             // Application menu
+             submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINE)] autorelease];
+-            bundleName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
++            bundleName = (NSString*)program_name;
+ 
+             if ([bundleName length])
+                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), bundleName];
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -119,6 +119,7 @@
+ extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
+ extern bool retina_on;       /* Whether Retina mode is currently active (enabled and display is in default mode). */
+ extern bool enable_app_nap;
++extern CFStringRef program_name;  /* the executable's name without its extension */
+ 
+ static inline CGRect cgrect_mac_from_win(CGRect rect)
+ {
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -53,6 +53,7 @@
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+ bool enable_app_nap = false;
++CFStringRef program_name = NULL;
+ 
+ pthread_key_t macdrv_thread_data_key = 0;
+ UINT64 app_icon_callback = 0;
+@@ -282,6 +283,12 @@
+     if ((p = wcsrchr(appname, '\\'))) appname = p + 1;
+     len = lstrlenW(appname);
+ 
++    if (len)
++    {
++        p = wcsrchr(appname, '.');
++        program_name = CFStringCreateWithCharacters(NULL, (const UniChar *)appname, p && p > appname ? p - appname : len);
++    }
++
+     if (len && len < MAX_PATH)
+     {
+         HKEY tmpkey;
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -176,7 +176,8 @@
+     if ((p = remove_tail( dir, "/loader" )))
+         path = build_path( p, "dlls/ntdll/ntdll.so" );
+ #if defined(__APPLE__) && defined(__aarch64__)
+-    else if ((p = remove_tail( dir, "/wine.app/Contents/MacOS" )))
++    else if ((p = remove_tail( dir, "/wine.app/Contents/MacOS" )) ||
++             (p = remove_tail( dir, "/Meridian Game.app/Contents/MacOS" )))
+         path = build_path( p, "ntdll.so" );
+ #endif
+     else
