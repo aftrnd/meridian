@@ -3,14 +3,14 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { LABEL, RESULTS, clean, compareVersions, findAppId, readFixed, readReport, readVersion, run, sections, tier } from './compat-reports.mjs';
+import { LABEL, RESULTS, clean, compareVersions, engineOf, findAppId, readFixed, readGame, readReport, readVersion, run, sections, tier } from './compat-reports.mjs';
 
 const REPO = 'someone/games';
 const BOT = { login: 'github-actions[bot]' };
 const PEAK = 'https://store.steampowered.com/app/3527290/';
 
 /** A report's text as GitHub writes a submitted form. */
-const form = ({ store = PEAK, details = '', meridian = '0.22.0', engine = '4.4.1', mac = 'Mac Studio, macOS 27.2.1', heading = 'What goes wrong', engineHeading = 'Meridian Engine version' } = {}) =>
+const form = ({ store = PEAK, details = '', meridian = '0.22.0', engine = '5.0.0', mac = 'Mac Studio, macOS 27.2.1', heading = 'What goes wrong', engineHeading = 'Meridian Engine version' } = {}) =>
   `### Steam store link\n\n${store}\n\n### ${heading}\n\n${details || '_No response_'}\n\n### Meridian version\n\n${meridian}\n\n### ${engineHeading}\n\n${engine}\n\n### Mac and macOS\n\n${mac}\n\n### Before you submit\n\n- [x] This issue contains no license key and no email address.\n`;
 
 function repository() {
@@ -93,7 +93,7 @@ test('a submitted form is read by its headings', () => {
   const read = sections(form({ details: 'Crashes at the title.\n\n### Steps\n\nPress Play.', meridian: 'Meridian 0.22.0' }));
   assert.equal(read.store, PEAK);
   assert.equal(read.details, 'Crashes at the title.\n\n### Steps\n\nPress Play.');
-  assert.deepEqual([read.meridian, read.engine, read.mac], ['Meridian 0.22.0', '4.4.1', 'Mac Studio, macOS 27.2.1']);
+  assert.deepEqual([read.meridian, read.engine, read.mac], ['Meridian 0.22.0', '5.0.0', 'Mac Studio, macOS 27.2.1']);
   assert.equal(sections(form()).details, '');
 });
 
@@ -153,21 +153,25 @@ test('the first report of a problem opens the game one issue, named as Steam nam
   assert.equal(game.title, 'PEAK');
   assert.equal(game.state, 'open');
   assert.deepEqual(r.labels(game.number), ['game', 'runs with issues']);
-  assert.match(game.body, /\| Runs with issues \| 1 \|/);
+  assert.match(game.body, /\| \*\*Meridian Engine\*\* \| 0 \| 1 \| 0 \|\n\| \*\*Legacy engine\*\* \| 0 \| 0 \| 0 \|/);
   assert.match(game.body, /template=2-runs-with-issues\.yml&title=PEAK&store=https%3A%2F%2Fstore\.steampowered\.com%2Fapp%2F3527290%2F/);
 
   const [filed] = r.comments(game.number);
-  assert.match(filed.body, /^\*\*Runs with issues\*\*, reported by @ada in #1\n\n> Sound crackles\.\n\nMeridian 0\.22\.0 · Meridian Engine 4\.4\.1 · Mac Studio, macOS 27\.2\.1\n/);
+  assert.match(filed.body, /^\*\*Runs with issues\*\*, reported by @ada in #1\n\n> Sound crackles\.\n\nMeridian 0\.22\.0 · Meridian Engine 5\.0\.0 · Mac Studio, macOS 27\.2\.1\n/);
   assert.equal(readReport(filed.body).app, '0.22.0');
 
   assert.equal(r.issue(report).state, 'closed');
   assert.equal(r.issue(report).title, 'PEAK: runs with issues');
   assert.match(r.comments(report)[0].body, /^Filed under #2, where every report for \*\*PEAK\*\* is kept/);
+  const onNew = {
+    runsWell: 0, runsWithIssues: 1, doesNotStart: 0, fixed: null,
+    latest: { result: 'runsWithIssues', meridian: '0.22.0', engine: '5.0.0', at: r.issue(report).created_at },
+    tested: null,
+  };
   assert.deepEqual(r.data().games[3527290], {
     name: 'PEAK', issue: 2, url: 'https://github.com/someone/games/issues/2', open: true,
-    runsWell: 0, runsWithIssues: 1, doesNotStart: 0, fixed: null, regression: false,
-    latest: { result: 'runsWithIssues', meridian: '0.22.0', engine: '4.4.1', at: r.issue(report).created_at },
-    tested: null,
+    regression: false, ...onNew,
+    engines: { meridian: onNew, legacy: { runsWell: 0, runsWithIssues: 0, doesNotStart: 0, fixed: null, latest: null, tested: null } },
   });
 });
 
@@ -336,14 +340,14 @@ test('an engine fix is judged by the engine version', async () => {
   r.report('nostart', 'ada', { details: 'Black window.', heading: 'What happens' });
   await r.go();
   const game = r.games()[0].number;
-  r.say(game, '/fixed engine 4.4.2', 'owner', 'OWNER');
+  r.say(game, '/fixed engine 5.0.1', 'owner', 'OWNER');
   await r.go({ name: 'issue_comment', action: 'created', issue: game });
-  assert.match(r.comments(game).at(-1).body, /^Fixed in Meridian Engine 4\.4\.2\./);
+  assert.match(r.comments(game).at(-1).body, /^Fixed in Meridian Engine 5\.0\.1\./);
 
-  r.report('nostart', 'bo', { details: 'Still black.', meridian: '0.24.0', engine: '4.4.1', heading: 'What happens' });
+  r.report('nostart', 'bo', { details: 'Still black.', meridian: '0.24.0', engine: '5.0.0', heading: 'What happens' });
   await r.go();
   assert.equal(r.issue(game).state, 'closed', 'a newer app on the old engine is still before the fix');
-  r.report('nostart', 'cy', { details: 'Still black.', meridian: '0.24.0', engine: '4.4.2', heading: 'What happens' });
+  r.report('nostart', 'cy', { details: 'Still black.', meridian: '0.24.0', engine: '5.0.1', heading: 'What happens' });
   await r.go();
   assert.equal(r.issue(game).state, 'open');
 });
@@ -413,11 +417,11 @@ test('a renamed game issue keeps its new name', async () => {
 test("the owner's own report is the game's test, and only the owner's", async () => {
   const r = repository();
   // The repository is someone/games, so "someone" is its owner, however the name is capitalised.
-  const own = r.report('well', 'Someone', { meridian: '0.26.0', engine: '4.4.2', heading: 'Anything worth knowing' });
+  const own = r.report('well', 'Someone', { meridian: '0.26.0', heading: 'Anything worth knowing' });
   await r.go();
   const game = r.games()[0].number;
-  assert.deepEqual(r.data().games[3527290].tested, { result: 'runsWell', meridian: '0.26.0', engine: '4.4.2', at: r.issue(own).created_at });
-  assert.match(r.issue(game).body, /\*\*Meridian Verified\.\*\* Tested by Meridian's developer: runs well, Meridian 0\.26\.0, 11 December 2026\./);
+  assert.deepEqual(r.data().games[3527290].tested, { result: 'runsWell', meridian: '0.26.0', engine: '5.0.0', at: r.issue(own).created_at });
+  assert.match(r.issue(game).body, /\*\*Meridian Verified\.\*\* Tested by Meridian's developer: runs well, Meridian 0\.26\.0, Meridian Engine 5\.0\.0, 11 December 2026\./);
   assert.equal(r.data().games[3527290].runsWell, 1, 'it counts as any report does');
 
   // What players report changes the counts and never the test.
@@ -455,4 +459,123 @@ test("the owner's latest report is the test, and a fix drops one from before it"
   await r.go();
   assert.equal(r.data().games[3527290].tested.result, 'runsWell');
   assert.match(r.issue(game).body, /\*\*Meridian Verified\.\*\*/);
+});
+
+// MARK: - Two engines
+
+const LEGACY = { engine: '4.4.4' };
+const counted = (side) => [side.runsWell, side.runsWithIssues, side.doesNotStart];
+
+test('an engine is told by its version', () => {
+  assert.deepEqual(['4.4.4', '4.3.2', '5.0.0', '10.1.0'].map(engineOf), ['legacy', 'legacy', 'meridian', 'meridian']);
+});
+
+test("a game has one issue, a player's report on each engine counts, and the newer engine is what it is shown as", async () => {
+  const r = repository();
+  const old = r.report('nostart', 'ada', { ...LEGACY, details: 'Black window.', heading: 'What happens' });
+  await r.go();
+  const game = r.games()[0].number;
+  assert.deepEqual(counted(r.data().games[3527290]), [0, 0, 1], 'with nobody on the newer engine, the legacy one stands in');
+  assert.deepEqual(r.labels(game), ['does not start', 'game', 'legacy engine']);
+  assert.equal(r.issue(old).title, "PEAK: doesn't start on the legacy engine");
+  assert.match(r.comments(game)[0].body, /Meridian 0\.22\.0 · legacy engine 4\.4\.4 · Mac Studio/);
+
+  r.report('well', 'ada', { heading: 'Anything worth knowing' });
+  await r.go();
+  assert.equal(r.games().length, 1);
+  const { engines, ...shown } = r.data().games[3527290];
+  assert.deepEqual([counted(engines.meridian), counted(engines.legacy), counted(shown)], [[1, 0, 0], [0, 0, 1], [1, 0, 0]]);
+  assert.match(r.issue(game).body, /\| \*\*Meridian Engine\*\* \| 1 \| 0 \| 0 \|\n\| \*\*Legacy engine\*\* \| 0 \| 0 \| 1 \|/);
+  assert.deepEqual(r.labels(game), ['game', 'legacy engine', 'runs well'], 'what is left to fix is on the legacy engine');
+  assert.equal(r.issue(game).state, 'open');
+
+  r.report('issues', 'bo', { details: 'Sound crackles.' });
+  await r.go();
+  assert.deepEqual(r.labels(game), ['game', 'runs with issues'], 'both engines have a problem now');
+});
+
+test('a fix in one engine says nothing of the other, and the issue closes when neither has a problem left', async () => {
+  const r = repository();
+  r.report('nostart', 'ada', { ...LEGACY, details: 'Black window.', heading: 'What happens' });
+  r.report('issues', 'bo', { details: 'Sound crackles.' });
+  await r.go();
+  const game = r.games()[0].number;
+
+  r.say(game, '/fixed engine 5.0.1', 'owner', 'OWNER');
+  await r.go({ name: 'issue_comment', action: 'created', issue: game });
+  let { engines } = r.data().games[3527290];
+  assert.deepEqual([counted(engines.meridian), counted(engines.legacy)], [[0, 0, 0], [0, 0, 1]]);
+  assert.deepEqual([engines.meridian.fixed, engines.legacy.fixed], [{ in: 'engine', version: '5.0.1' }, null]);
+  assert.equal(r.issue(game).state, 'open', "the legacy engine's problem is still there");
+  assert.deepEqual(r.labels(game), ['game', 'legacy engine']);
+
+  r.say(game, '/fixed engine 4.4.5', 'owner', 'OWNER');
+  await r.go({ name: 'issue_comment', action: 'created', issue: game });
+  assert.equal(r.issue(game).state, 'closed');
+  assert.match(r.comments(game).at(-1).body, /^Fixed in legacy engine 4\.4\.5\./);
+
+  // Newer than the legacy fix by its number, and nothing to do with it.
+  const late = r.report('issues', 'cy', { details: 'Sound crackles.', engine: '5.0.0' });
+  await r.go();
+  assert.equal(r.issue(game).state, 'closed');
+  assert.match(r.comments(late)[0].body, /This was fixed in Meridian Engine 5\.0\.1, and your report is from an older version\./);
+
+  r.report('nostart', 'ada', { engine: '4.4.5', details: 'Still black.', heading: 'What happens' });
+  await r.go();
+  assert.equal(r.issue(game).state, 'open');
+  assert.deepEqual(r.labels(game), ['game', 'legacy engine', 'regression']);
+
+  // Fixing the engine that came back takes the mark off, one comment for each fix.
+  r.say(game, '/fixed engine 4.4.6', 'owner', 'OWNER');
+  await r.go({ name: 'issue_comment', action: 'created', issue: game });
+  await r.go({ name: 'schedule' }, { recount: true });
+  assert.equal(r.issue(game).state, 'closed');
+  assert.deepEqual(r.labels(game), ['game']);
+  assert.equal(r.comments(game).filter((c) => c.body.startsWith('Fixed in ')).length, 3);
+});
+
+test('a fix in Meridian is one for both engines, and is said once', async () => {
+  const r = repository();
+  r.report('nostart', 'ada', { ...LEGACY, details: 'Black window.', heading: 'What happens' });
+  r.report('nostart', 'bo', { details: 'Black window.', heading: 'What happens' });
+  await r.go();
+  const game = r.games()[0].number;
+  r.say(game, '/fixed 0.23.0', 'owner', 'OWNER');
+  await r.go({ name: 'issue_comment', action: 'created', issue: game });
+  const { engines } = r.data().games[3527290];
+  assert.deepEqual([counted(engines.meridian), counted(engines.legacy)], [[0, 0, 0], [0, 0, 0]]);
+  assert.equal(r.issue(game).state, 'closed');
+  assert.equal(r.comments(game).filter((c) => c.body.startsWith('Fixed in Meridian 0.23.0.')).length, 1);
+  assert.equal(r.issue(game).body.split('**Fixed in ').length, 2);
+});
+
+test("the owner's test on the legacy engine stands until there is one on the newer", async () => {
+  const r = repository();
+  r.report('well', 'someone', { ...LEGACY, heading: 'Anything worth knowing' });
+  r.report('well', 'ada', { heading: 'Anything worth knowing' });
+  await r.go();
+  assert.equal(r.data().games[3527290].tested.engine, '4.4.4');
+  assert.equal(r.data().games[3527290].latest.engine, '5.0.0');
+  r.report('issues', 'someone', { details: 'Sound crackles.' });
+  await r.go();
+  const { tested, engines } = r.data().games[3527290];
+  assert.deepEqual([tested.result, engines.legacy.tested.result], ['runsWithIssues', 'runsWell']);
+});
+
+test('an issue from before the engines were kept apart is counted again, and its fix is not announced twice', async () => {
+  const r = repository();
+  r.report('nostart', 'ada', { engine: '4.4.2', details: 'Black window.', heading: 'What happens' });
+  await r.go();
+  const game = r.games()[0].number;
+  r.say(game, '/fixed engine 4.4.4', 'owner', 'OWNER');
+  await r.go({ name: 'issue_comment', action: 'created', issue: game });
+  const { comment } = readGame(r.issue(game).body).engines.legacy.fixed;
+  // Its record as the script wrote it until then.
+  const old = { appid: 3527290, name: 'PEAK', fixed: { in: 'engine', version: '4.4.4', comment }, totals: { well: 0, issues: 0, nostart: 0 }, latest: null, tested: null, open: false, regression: false };
+  r.issue(game).body = `<!-- meridian-game ${JSON.stringify(old)} -->\nHow **PEAK** runs`;
+  const said = r.comments(game).length;
+  await r.go();
+  assert.equal(r.comments(game).length, said);
+  assert.equal(r.issue(game).state, 'closed');
+  assert.deepEqual(r.data().games[3527290].engines.legacy.fixed, { in: 'engine', version: '4.4.4' });
 });

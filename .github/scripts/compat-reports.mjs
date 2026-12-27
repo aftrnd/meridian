@@ -6,6 +6,12 @@
 // counts the game's reports and writes the list of every game to community.json on the
 // compat-data branch.
 //
+// Meridian has two engines, and a game can run well on one and not on the other. So a game's
+// issue keeps the results of each apart, told by the engine version in the report: 4 is the
+// legacy engine, 5 and later the Meridian Engine. The newer engine is what a game is shown as
+// (its label, and the counts outside "engines" in the list); the legacy engine's results stand
+// in for it until somebody has reported the game on the newer one.
+//
 // A report filed by the account this repository belongs to is Meridian's developer's own test of
 // the game. It counts as any player's does, and the list also carries it by itself ("tested"),
 // so a game that test says runs well can be shown as Meridian Verified without a hand in it.
@@ -16,6 +22,8 @@
 //   - Comment "/fixed 0.23.0" (or "/fixed engine 4.4.2") on a game's issue when a fix ships.
 //     Reports from older versions stop counting, and a problem reported from that version or a
 //     later one opens the issue again, marked as a regression. Deleting the comment takes it back.
+//     An engine's version is a fix for that engine alone ("/fixed engine 5.0.1" says nothing of
+//     the legacy engine), and the issue stays open while the other one has a problem to fix.
 //
 // Everything is worked out again from the issues on every run, so a run that is skipped, or
 // stopped half way, loses nothing: the next one picks it up.
@@ -29,7 +37,16 @@ export const RESULTS = {
   nostart: { label: 'does not start', words: "Doesn't start", key: 'doesNotStart', template: '3-does-not-start.yml' },
 };
 
-export const LABEL = { report: 'report', game: 'game', needsInfo: 'needs info', regression: 'regression' };
+/** The two engines, the one a game is shown by first. */
+export const ENGINES = {
+  meridian: { heading: 'Meridian Engine', words: 'Meridian Engine' },
+  legacy: { heading: 'Legacy engine', words: 'legacy engine' },
+};
+
+/** Which engine a version is of. The legacy engine is version 4 and stays that. */
+export const engineOf = (version) => (Number.parseInt(version, 10) >= 5 ? 'meridian' : 'legacy');
+
+export const LABEL = { report: 'report', game: 'game', needsInfo: 'needs info', regression: 'regression', legacy: 'legacy engine' };
 
 /** Every label this script uses. A form's labels are only applied when they exist. */
 export const LABELS = [
@@ -39,6 +56,7 @@ export const LABELS = [
   { name: RESULTS.issues.label, color: 'd4a72c', description: 'Players report issues while playing.' },
   { name: RESULTS.nostart.label, color: 'cf222e', description: "Players report that it doesn't start." },
   { name: LABEL.regression, color: 'b60205', description: 'Reported again after a fix.' },
+  { name: LABEL.legacy, color: 'bfc5cc', description: 'Only the legacy engine has a problem reported.' },
   { name: LABEL.needsInfo, color: 'fbca04', description: 'Waiting for the reporter.' },
 ];
 
@@ -158,7 +176,11 @@ export function readFixed(body) {
   return m ? { in: m[1] ? 'engine' : 'app', version: m[2] } : null;
 }
 
-const fixedWords = (fixed) => `${fixed.in === 'engine' ? 'Meridian Engine' : 'Meridian'} ${fixed.version}`;
+const engineWords = (version) => `${ENGINES[engineOf(version)].words} ${version}`;
+const fixedWords = (fixed) => (fixed.in === 'engine' ? engineWords(fixed.version) : `Meridian ${fixed.version}`);
+
+/** Whether a fix is one for this engine: a version of Meridian is for both. */
+const isFor = (fixed, engine) => fixed.in === 'app' || engineOf(fixed.version) === engine;
 
 const longDate = (iso) => {
   const d = new Date(iso);
@@ -180,8 +202,9 @@ function counts(report, fixed) {
 }
 
 /**
- * Each player's latest report, the ones that still count, and their totals. `tested` is the one
- * among them filed by `owner`, the account the repository belongs to: the developer's own test.
+ * One engine's reports: each player's latest, the ones that still count, and their totals.
+ * `tested` is the one among them filed by `owner`, the account the repository belongs to: the
+ * developer's own test.
  */
 export function summarize(reports, fixed, owner = null) {
   const latest = new Map();
@@ -195,39 +218,53 @@ export function summarize(reports, fixed, owner = null) {
   return { current, totals, latest: brief(current.at(-1)), tested: brief(own) };
 }
 
+const problems = (totals) => totals.issues + totals.nostart;
+
 /** The label a game wears: what most players report. Problems win a tie, and so does the worse one. */
 export function tier(totals) {
-  const problems = totals.issues + totals.nostart;
-  if (problems + totals.well === 0) return null;
-  if (totals.well > problems) return 'well';
+  if (problems(totals) + totals.well === 0) return null;
+  if (totals.well > problems(totals)) return 'well';
   return totals.nostart >= totals.issues ? 'nostart' : 'issues';
 }
 
+const NOTHING = { fixed: null, totals: { well: 0, issues: 0, nostart: 0 }, latest: null, tested: null };
+
+/** What a game's record says of one engine. A game not counted yet has nothing. */
+const on = (game, engine) => game.engines?.[engine] ?? NOTHING;
+
+/** The engine a game is shown by: the newer one as soon as there is anything to say of it. */
+function shownBy(game) {
+  const { totals, fixed } = on(game, 'meridian');
+  return totals.well + problems(totals) > 0 || fixed?.in === 'engine' ? 'meridian' : 'legacy';
+}
+
 export function gameBody(repo, game) {
-  const t = game.totals ?? { well: 0, issues: 0, nostart: 0 };
+  const engines = Object.keys(ENGINES);
+  const results = Object.keys(RESULTS);
   const lines = [
     hidden('meridian-game', game),
     `How **${clean(game.name, 200)}** ([Steam](${storeLink(game.appid)})) runs in Meridian, from players' reports.`,
     '',
-    '| Result | Reports |',
-    '|---|---|',
-    ...Object.keys(RESULTS).map((k) => `| ${RESULTS[k].words} | ${t[k]} |`),
+    `| | ${results.map((k) => RESULTS[k].words).join(' | ')} |`,
+    '|---|---|---|---|',
+    ...engines.map((e) => `| **${ENGINES[e].heading}** | ${results.map((k) => on(game, e).totals[k]).join(' | ')} |`),
     '',
   ];
-  if (game.fixed) {
-    lines.push(`**Fixed in ${fixedWords(game.fixed)}.** Only reports from that version or a later one are counted.`, '');
+  // A fix in Meridian itself is one for both engines, and is said once.
+  for (const words of new Set(engines.flatMap((e) => (on(game, e).fixed ? [fixedWords(on(game, e).fixed)] : [])))) {
+    lines.push(`**Fixed in ${words}.** Only reports from that version or a later one are counted.`, '');
   }
-  if (game.tested) {
-    const from = game.tested.app ? `, Meridian ${game.tested.app}` : '';
-    const verified = game.tested.result === 'well' ? '**Meridian Verified.** ' : '';
-    lines.push(`${verified}Tested by Meridian's developer: ${RESULTS[game.tested.result].words.toLowerCase()}${from}, ${longDate(game.tested.at)}.`, '');
+  const said = (r) => {
+    const from = [r.app && `Meridian ${r.app}`, r.engine && engineWords(r.engine)].filter(Boolean).map((words) => `, ${words}`).join('');
+    return `${RESULTS[r.result].words.toLowerCase()}${from}, ${longDate(r.at)}.`;
+  };
+  for (const { tested } of engines.map((e) => on(game, e))) {
+    if (tested) lines.push(`${tested.result === 'well' ? '**Meridian Verified.** ' : ''}Tested by Meridian's developer: ${said(tested)}`, '');
   }
-  if (game.latest) {
-    const from = game.latest.app ? `, Meridian ${game.latest.app}` : '';
-    lines.push(`Latest report: ${RESULTS[game.latest.result].words.toLowerCase()}${from}, ${longDate(game.latest.at)}.`, '');
-  }
+  const latest = engines.flatMap((e) => on(game, e).latest ?? []).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1);
+  if (latest) lines.push(`Latest report: ${said(latest)}`, '');
   lines.push(
-    `Each player's latest report counts once. To add yours: ${Object.keys(RESULTS)
+    `Each player's latest report on each engine counts once. To add yours: ${Object.keys(RESULTS)
       .map((k) => `[${RESULTS[k].words}](${reportLink(repo, k, game)})`)
       .join(' · ')}`,
     '',
@@ -247,22 +284,29 @@ function reportComment(report, issue, details, setup) {
 /** community.json: what the app and the site read. */
 export function buildData(repo, games, now) {
   const brief = (r) => (r ? { result: RESULTS[r.result].key, meridian: r.app, engine: r.engine, at: r.at } : null);
+  const results = ({ totals, fixed, latest, tested }) => ({
+    runsWell: totals.well,
+    runsWithIssues: totals.issues,
+    doesNotStart: totals.nostart,
+    fixed: fixed ? { in: fixed.in, version: fixed.version } : null,
+    latest: brief(latest),
+    // The developer's own latest report that still counts, or null: a game it says runs well is Meridian Verified.
+    tested: brief(tested),
+  });
   const out = {};
   for (const { number, game } of [...games].sort((a, b) => a.game.appid - b.game.appid)) {
-    const t = game.totals ?? { well: 0, issues: 0, nostart: 0 };
+    const meridian = results(on(game, 'meridian'));
+    const legacy = results(on(game, 'legacy'));
     out[game.appid] = {
       name: game.name,
       issue: number,
       url: `https://github.com/${repo}/issues/${number}`,
       open: game.open === true,
-      runsWell: t.well,
-      runsWithIssues: t.issues,
-      doesNotStart: t.nostart,
-      fixed: game.fixed ? { in: game.fixed.in, version: game.fixed.version } : null,
       regression: game.regression === true,
-      latest: brief(game.latest),
-      // The developer's own latest report that still counts, or null: a game it says runs well is Meridian Verified.
-      tested: brief(game.tested),
+      // What the game is shown as. The developer's test on the legacy engine stands until there is one on the newer.
+      ...(shownBy(game) === 'meridian' ? meridian : legacy),
+      tested: meridian.tested ?? legacy.tested,
+      engines: { meridian, legacy },
     };
   }
   return { version: 1, updated: now.toISOString(), games: out };
@@ -298,6 +342,9 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     games.set(game.appid, entry);
     byNumber.set(issue.number, entry);
   }
+
+  // A record without its engines is of a game never counted, or from before they were kept apart.
+  for (const entry of [...byNumber.values()]) if (!entry.game.engines) await count(entry);
 
   // Which games to count again: the one this event is about, and any a person commented on lately.
   const dirty = new Set();
@@ -342,7 +389,7 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     const missing = [];
     if (!appid) missing.push(`the game's Steam store link under "${STORE_HEADING}", for example \`${storeLink(881100)}\``);
     if (!app) missing.push('the version number under "Meridian version", for example `0.22.0`');
-    if (!engine) missing.push("the engine's version number, for example `4.4.2`");
+    if (!engine) missing.push("the engine's version number, for example `5.0.0`");
     if (missing.length) {
       return ask(issue, `This report can't be filed under its game yet. Edit it and add:\n\n${missing.map((m) => `- ${m}`).join('\n')}\n\nMeridian › Settings › Updates shows both version numbers. The report is filed as soon as it is edited.`);
     }
@@ -366,20 +413,21 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
     }
 
     const { game, number } = entry;
-    const setup = [`Meridian ${app}`, `Meridian Engine ${engine}`, oneLine(answers.mac, 200)].filter(Boolean).join(' · ');
+    const setup = [`Meridian ${app}`, engineWords(engine), oneLine(answers.mac, 200)].filter(Boolean).join(' · ');
     const report = { result, reporter: issue.user.login, from: issue.number, at: issue.created_at, app, engine };
     // A run stopped after the comment and before the close must not file the report twice.
     const filed = (await gh.listComments(number)).some((c) => isScript(c.user) && readReport(c.body)?.from === issue.number);
     if (!filed) await gh.createComment(number, reportComment(report, issue, clean(answers.details, 4000), setup));
 
     const thanks = [`Filed under #${number}, where every report for **${clean(game.name, 200)}** is kept and fixes are announced. Thank you.`];
-    if (game.fixed && result !== 'well' && !counts(report, game.fixed)) {
-      thanks.push(`This was fixed in ${fixedWords(game.fixed)}, and your report is from an older version. If it still happens after updating, report it again.`);
+    const { fixed } = on(game, engineOf(engine));
+    if (fixed && result !== 'well' && !counts(report, fixed)) {
+      thanks.push(`This was fixed in ${fixedWords(fixed)}, and your report is from an older version. If it still happens after updating, report it again.`);
     }
     const thanked = (await gh.listComments(issue.number)).some((c) => isScript(c.user) && c.body.startsWith(thanks[0]));
     if (!thanked) await gh.createComment(issue.number, thanks.join('\n\n'));
     await gh.updateIssue(issue.number, {
-      title: `${game.name}: ${RESULTS[result].words.toLowerCase()}`,
+      title: `${game.name}: ${RESULTS[result].words.toLowerCase()}${engineOf(engine) === 'legacy' ? ' on the legacy engine' : ''}`,
       state: 'closed',
       state_reason: 'completed',
       labels: issue.labels.map((l) => l.name).filter((n) => n !== LABEL.needsInfo),
@@ -407,49 +455,55 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
       return;
     }
     const reports = [];
-    let command = null;
+    const fixes = [];
     for (const c of await gh.listComments(entry.number)) {
       if (isScript(c.user)) {
         const report = readReport(c.body);
         if (report) reports.push(report);
       } else if (OWNERS.has(c.author_association)) {
         const fixed = readFixed(c.body);
-        if (fixed) command = { ...fixed, comment: c.id };
+        if (fixed) fixes.push({ ...fixed, comment: c.id });
       }
     }
 
-    // The issue's title is the game's name (a person may correct it), and the last "/fixed" is the fix:
-    // deleting that comment takes the fix back.
-    const before = entry.game.fixed ?? null;
-    const game = { appid: entry.game.appid, name: oneLine(issue.title, 120) || entry.game.name, fixed: command };
-    const announce = Boolean(command) && !(before && before.comment === command.comment && before.in === command.in && before.version === command.version);
-    const { current, totals, latest, tested } = summarize(reports, game.fixed, owner);
-    game.totals = totals;
-    game.latest = latest;
-    game.tested = tested;
+    // The issue's title is the game's name (a person may correct it), and an engine's last "/fixed" is
+    // its fix: deleting that comment takes the fix back.
+    const key = (fixed) => `${fixed.comment} ${fixed.in} ${fixed.version}`;
+    const known = new Set([entry.game.fixed, ...Object.keys(ENGINES).map((e) => on(entry.game, e).fixed)].filter(Boolean).map(key));
+    const engines = {};
+    const news = new Map();
+    const since = [];
+    for (const engine of Object.keys(ENGINES)) {
+      const fixed = fixes.findLast((f) => isFor(f, engine)) ?? null;
+      const { current, totals, latest, tested } = summarize(reports.filter((r) => engineOf(r.engine) === engine), fixed, owner);
+      engines[engine] = { fixed, totals, latest, tested };
+      if (fixed && !known.has(key(fixed))) news.set(key(fixed), fixed);
+      if (issue.state === 'closed' && current.some((r) => r.result !== 'well' && Date.parse(r.at) > Date.parse(issue.closed_at))) since.push(engine);
+    }
+    const game = { appid: entry.game.appid, name: oneLine(issue.title, 120) || entry.game.name, engines };
 
     let state = issue.state;
     let regression = issue.labels.some((l) => l.name === LABEL.regression);
-    if (announce) {
-      state = 'closed';
-      regression = false;
-    } else if (issue.state === 'closed') {
+    if (news.size) {
+      // Closed by the fix, unless the other engine still has a problem of its own.
+      const left = Object.values(engines).filter((e) => !(e.fixed && news.has(key(e.fixed))) && problems(e.totals) > 0);
+      if (!left.length) state = 'closed';
+      regression = regression && left.some((e) => e.fixed);
+    } else if (since.length) {
       // Closed by a person or by a fix: only a problem reported since then opens it again.
-      const since = Date.parse(issue.closed_at);
-      if (current.some((r) => r.result !== 'well' && Date.parse(r.at) > since)) {
-        state = 'open';
-        regression = Boolean(game.fixed);
-      }
+      state = 'open';
+      regression = since.some((engine) => engines[engine].fixed);
     }
     game.open = state === 'open';
     game.regression = regression;
 
     const ours = new Set(LABELS.map((l) => l.name));
-    const worn = tier(totals);
+    const worn = tier(engines[shownBy(game)].totals);
     const labels = [
       ...issue.labels.map((l) => l.name).filter((n) => !ours.has(n)),
       LABEL.game,
       ...(worn ? [RESULTS[worn].label] : []),
+      ...(problems(engines.legacy.totals) > 0 && problems(engines.meridian.totals) === 0 ? [LABEL.legacy] : []),
       ...(regression ? [LABEL.regression] : []),
     ];
     const body = gameBody(repo, game);
@@ -460,8 +514,8 @@ export async function run({ gh, steam, repo, event = {}, now = new Date(), recou
       change.state = state;
       if (state === 'closed') change.state_reason = 'completed';
     }
-    if (announce) {
-      await gh.createComment(entry.number, `Fixed in ${fixedWords(game.fixed)}. A problem reported from that version or a later one opens this again.`);
+    for (const fixed of news.values()) {
+      await gh.createComment(entry.number, `Fixed in ${fixedWords(fixed)}. A problem reported from that version or a later one opens this again.`);
     }
     if (Object.keys(change).length) await gh.updateIssue(entry.number, change);
     entry.game = game;

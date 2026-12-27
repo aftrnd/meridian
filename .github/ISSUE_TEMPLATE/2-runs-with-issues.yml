@@ -27,15 +27,15 @@ body:
     attributes:
       label: Meridian version
       description: Meridian › Settings › Updates.
-      placeholder: 0.22.0
+      placeholder: 0.28.0
     validations:
       required: true
   - type: input
     id: engine
     attributes:
       label: Meridian Engine version
-      description: Meridian › Settings › Updates.
-      placeholder: 4.4.4
+      description: Meridian › Settings › Updates. Version 4 is the legacy engine. Each engine's results are kept apart.
+      placeholder: 5.0.0
     validations:
       required: true
   - type: input
