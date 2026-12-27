@@ -19,7 +19,7 @@ The Meridian app's own source code is not in this repository, and this repositor
 | **Meridian Engine 5** (`v5.Y.Z-engine`) | as ARM64 code, without Rosetta | macOS 27 or later | [Scripts/engine-next/](Scripts/engine-next/) |
 | **The legacy engine** (`v4.Y.Z-engine`) | as x86_64 code, through Rosetta 2 | macOS 15 to 27 | [Scripts/engine/](Scripts/engine/) |
 
-Meridian uses engine 5 wherever macOS can run it and the legacy engine elsewhere. Each has its own releases.
+Meridian 0.28 and later use engine 5 where macOS can run it, and the legacy engine elsewhere or when you choose it in Settings. Earlier versions of Meridian use the legacy engine. Each engine has its own releases.
 
 ## Reporting how a game runs, or a problem
 
