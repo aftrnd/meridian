@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-29T22:54:23.665Z",
+  "updated": "2026-12-29T22:54:52.798Z",
   "games": {
     "70": {
       "name": "Half-Life",
@@ -759,30 +759,40 @@
       "url": "https://github.com/aftrnd/meridian/issues/37",
       "open": true,
       "regression": false,
-      "runsWell": 0,
-      "runsWithIssues": 1,
+      "runsWell": 1,
+      "runsWithIssues": 0,
       "doesNotStart": 0,
       "fixed": null,
       "latest": {
-        "result": "runsWithIssues",
-        "meridian": "0.26.1",
-        "engine": "4.4.2",
-        "at": "2026-12-21T20:12:47Z"
+        "result": "runsWell",
+        "meridian": "0.28.2",
+        "engine": "5.0.1",
+        "at": "2026-12-29T22:54:21Z"
       },
       "tested": {
-        "result": "runsWithIssues",
-        "meridian": "0.26.1",
-        "engine": "4.4.2",
-        "at": "2026-12-21T20:12:47Z"
+        "result": "runsWell",
+        "meridian": "0.28.2",
+        "engine": "5.0.1",
+        "at": "2026-12-29T22:54:21Z"
       },
       "engines": {
         "meridian": {
-          "runsWell": 0,
+          "runsWell": 1,
           "runsWithIssues": 0,
           "doesNotStart": 0,
           "fixed": null,
-          "latest": null,
-          "tested": null
+          "latest": {
+            "result": "runsWell",
+            "meridian": "0.28.2",
+            "engine": "5.0.1",
+            "at": "2026-12-29T22:54:21Z"
+          },
+          "tested": {
+            "result": "runsWell",
+            "meridian": "0.28.2",
+            "engine": "5.0.1",
+            "at": "2026-12-29T22:54:21Z"
+          }
         },
         "legacy": {
           "runsWell": 0,
